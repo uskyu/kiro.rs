@@ -8,7 +8,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::kiro::model::events::Event;
-use crate::model::config::CacheSimulationConfig;
+use crate::model::config::{CacheSimulationConfig, UsageSample};
 
 /// 找到小于等于目标位置的最近有效UTF-8字符边界
 ///
@@ -532,6 +532,11 @@ pub struct StreamContext {
     strip_thinking_leading_newline: bool,
     /// 缓存模拟配置
     pub cache_config: CacheSimulationConfig,
+    /// 本次请求的计费采样结果（保证 message_start 与 message_delta 一致）
+    ///
+    /// 构造时采样一次：随机倍率与区间抽样值就此固定，但基数仍是实时真实
+    /// token，故后续事件用真实值重算即可得到一致的 usage。
+    usage_sample: UsageSample,
 }
 
 impl StreamContext {
@@ -578,6 +583,7 @@ impl StreamContext {
             thinking_block_index: None,
             text_block_index: None,
             strip_thinking_leading_newline: false,
+            usage_sample: cache_config.sample(),
             cache_config,
         }
     }
@@ -600,70 +606,12 @@ impl StreamContext {
         })
     }
 
-    /// 根据缓存模拟配置构造 usage JSON
-    ///
-    /// 混合模式：强制覆盖 > 随机倍率 > 固定倍率 > 缓存模拟
+    /// 构建本次请求的 usage JSON（复用同一采样结果）
     fn build_cache_usage(&self, input_tokens: i32, output_tokens: i32) -> serde_json::Value {
-        if !self.cache_config.enabled || input_tokens < self.cache_config.min_tokens_to_trigger {
-            return json!({
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens
-            });
-        }
-
-        // 概率触发
-        if self.cache_config.cache_trigger_probability < 1.0 {
-            if fastrand::f64() > self.cache_config.cache_trigger_probability {
-                return json!({
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens
-                });
-            }
-        }
-
-        // 计算 input 最终报告值
-        let reported_input = if self.cache_config.force_input_tokens > 0 {
-            self.cache_config.force_input_tokens
-        } else if self.cache_config.random_multiplier {
-            let ratio = Self::random_in_range(
-                self.cache_config.input_multiplier_min,
-                self.cache_config.input_multiplier_max,
-            );
-            (input_tokens as f64 * ratio).max(1.0) as i32
-        } else {
-            (input_tokens as f64 * self.cache_config.input_tokens_multiplier).max(1.0) as i32
-        };
-
-        // 计算 output 最终报告值
-        let reported_output = if self.cache_config.force_output_tokens > 0 {
-            self.cache_config.force_output_tokens
-        } else if self.cache_config.random_multiplier {
-            let ratio = Self::random_in_range(
-                self.cache_config.output_multiplier_min,
-                self.cache_config.output_multiplier_max,
-            );
-            (output_tokens as f64 * ratio).max(1.0) as i32
-        } else {
-            (output_tokens as f64 * self.cache_config.output_tokens_multiplier).max(1.0) as i32
-        };
-
-        // 缓存字段
-        let cache_read = if self.cache_config.force_cache_read_tokens > 0 {
-            self.cache_config.force_cache_read_tokens
-        } else {
-            (reported_input as f64 * self.cache_config.cache_hit_ratio) as i32
-        };
-
-        let cache_creation = if self.cache_config.force_cache_creation_tokens > 0 {
-            self.cache_config.force_cache_creation_tokens
-        } else {
-            (reported_input as f64 * self.cache_config.cache_creation_ratio) as i32
-        };
-
-        let mut usage = json!({
-            "input_tokens": reported_input,
-            "output_tokens": reported_output
-        });
+        let mut usage = self.usage_sample.to_usage_json(input_tokens, output_tokens);
+        let (cache_read, cache_creation) = self
+            .cache_config
+            .cache_tokens(&self.usage_sample, input_tokens);
         if cache_read > 0 {
             usage["cache_read_input_tokens"] = json!(cache_read);
         }
@@ -671,15 +619,6 @@ impl StreamContext {
             usage["cache_creation_input_tokens"] = json!(cache_creation);
         }
         usage
-    }
-
-    /// 在 [min, max] 范围内生成随机 f64
-    fn random_in_range(min: f64, max: f64) -> f64 {
-        if min >= max {
-            return min;
-        }
-        let range = max - min;
-        min + fastrand::f64() * range
     }
 
     /// 生成初始事件序列 (message_start + 文本块 start)

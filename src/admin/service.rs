@@ -463,25 +463,7 @@ impl AdminService {
     /// 获取缓存模拟配置
     pub fn get_cache_simulation(&self) -> CacheSimulationResponse {
         let config = self.cache_simulation.read().clone();
-        CacheSimulationResponse {
-            enabled: config.enabled,
-            cache_hit_ratio: config.cache_hit_ratio,
-            cache_creation_ratio: config.cache_creation_ratio,
-            min_tokens_to_trigger: config.min_tokens_to_trigger,
-            cache_trigger_probability: config.cache_trigger_probability,
-            input_tokens_multiplier: config.input_tokens_multiplier,
-            output_tokens_multiplier: config.output_tokens_multiplier,
-            random_multiplier: config.random_multiplier,
-            input_multiplier_min: config.input_multiplier_min,
-            input_multiplier_max: config.input_multiplier_max,
-            output_multiplier_min: config.output_multiplier_min,
-            output_multiplier_max: config.output_multiplier_max,
-            force_override: config.force_override,
-            force_input_tokens: config.force_input_tokens,
-            force_output_tokens: config.force_output_tokens,
-            force_cache_read_tokens: config.force_cache_read_tokens,
-            force_cache_creation_tokens: config.force_cache_creation_tokens,
-        }
+        cache_simulation_to_response(&config)
     }
 
     /// 设置缓存模拟配置
@@ -525,6 +507,30 @@ impl AdminService {
                 return Err(AdminServiceError::InvalidCredential(
                     "强制覆盖的缓存 token 值不能为负数".to_string(),
                 ));
+            }
+        }
+        // 绝对数值区间：上限 <=0 表示未启用；启用时下限不得大于上限
+        for (name, min, max) in [
+            (
+                "input_tokens_range",
+                req.input_tokens_range_min,
+                req.input_tokens_range_max,
+            ),
+            (
+                "output_tokens_range",
+                req.output_tokens_range_min,
+                req.output_tokens_range_max,
+            ),
+        ] {
+            if min < 0 {
+                return Err(AdminServiceError::InvalidCredential(format!(
+                    "{name} 下限不能为负数"
+                )));
+            }
+            if max > 0 && min > max {
+                return Err(AdminServiceError::InvalidCredential(format!(
+                    "{name} 下限不能大于上限"
+                )));
             }
         }
         if req.random_multiplier {
@@ -576,6 +582,10 @@ impl AdminService {
             force_output_tokens: req.force_output_tokens,
             force_cache_read_tokens: req.force_cache_read_tokens,
             force_cache_creation_tokens: req.force_cache_creation_tokens,
+            input_tokens_range_min: req.input_tokens_range_min,
+            input_tokens_range_max: req.input_tokens_range_max,
+            output_tokens_range_min: req.output_tokens_range_min,
+            output_tokens_range_max: req.output_tokens_range_max,
         };
 
         // 持久化到配置文件
@@ -605,25 +615,7 @@ impl AdminService {
         // 更新内存中的配置
         *self.cache_simulation.write() = new_config;
 
-        Ok(CacheSimulationResponse {
-            enabled: req.enabled,
-            cache_hit_ratio: req.cache_hit_ratio,
-            cache_creation_ratio: req.cache_creation_ratio,
-            min_tokens_to_trigger: req.min_tokens_to_trigger,
-            cache_trigger_probability: req.cache_trigger_probability,
-            input_tokens_multiplier: req.input_tokens_multiplier,
-            output_tokens_multiplier: req.output_tokens_multiplier,
-            random_multiplier: req.random_multiplier,
-            input_multiplier_min: req.input_multiplier_min,
-            input_multiplier_max: req.input_multiplier_max,
-            output_multiplier_min: req.output_multiplier_min,
-            output_multiplier_max: req.output_multiplier_max,
-            force_override: req.force_override,
-            force_input_tokens: req.force_input_tokens,
-            force_output_tokens: req.force_output_tokens,
-            force_cache_read_tokens: req.force_cache_read_tokens,
-            force_cache_creation_tokens: req.force_cache_creation_tokens,
-        })
+        Ok(cache_simulation_to_response(&new_config))
     }
 
     // ============ 余额缓存持久化 ============
@@ -773,5 +765,34 @@ impl AdminService {
         } else {
             AdminServiceError::InternalError(msg)
         }
+    }
+}
+
+/// 将内部配置转换为 Admin API 响应
+///
+/// 集中一处构造，避免 get/set 各自手写字段而漏掉新增项。
+fn cache_simulation_to_response(config: &CacheSimulationConfig) -> CacheSimulationResponse {
+    CacheSimulationResponse {
+        enabled: config.enabled,
+        cache_hit_ratio: config.cache_hit_ratio,
+        cache_creation_ratio: config.cache_creation_ratio,
+        min_tokens_to_trigger: config.min_tokens_to_trigger,
+        cache_trigger_probability: config.cache_trigger_probability,
+        input_tokens_multiplier: config.input_tokens_multiplier,
+        output_tokens_multiplier: config.output_tokens_multiplier,
+        random_multiplier: config.random_multiplier,
+        input_multiplier_min: config.input_multiplier_min,
+        input_multiplier_max: config.input_multiplier_max,
+        output_multiplier_min: config.output_multiplier_min,
+        output_multiplier_max: config.output_multiplier_max,
+        force_override: config.force_override,
+        force_input_tokens: config.force_input_tokens,
+        force_output_tokens: config.force_output_tokens,
+        force_cache_read_tokens: config.force_cache_read_tokens,
+        force_cache_creation_tokens: config.force_cache_creation_tokens,
+        input_tokens_range_min: config.input_tokens_range_min,
+        input_tokens_range_max: config.input_tokens_range_max,
+        output_tokens_range_min: config.output_tokens_range_min,
+        output_tokens_range_max: config.output_tokens_range_max,
     }
 }
