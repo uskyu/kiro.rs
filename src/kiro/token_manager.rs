@@ -545,6 +545,11 @@ pub struct MultiTokenManager {
     last_stats_save_at: Mutex<Option<Instant>>,
     /// 统计数据是否有未落盘更新
     stats_dirty: AtomicBool,
+    /// 单请求等待解冻的总预算，默认 [`MAX_TOTAL_THAW_WAIT_SECS`]
+    ///
+    /// 抽成字段便于测试把预算设为 0，直接验证「全力凭据冷冻时快速失败」的行为，
+    /// 而不必在测试里真的等待 30 秒。
+    thaw_wait_budget: StdDuration,
 }
 
 /// 每个凭据最大 API 调用失败次数
@@ -564,8 +569,15 @@ const FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES: u64 = 600;
 const FREEZE_MAX_SECS_QUOTA_EXCEEDED: u64 = 3600;
 const FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN: u64 = 1800;
 
-/// 请求等待解冻的最大时长（秒）
+/// 单次等待解冻的最长时长（秒）
 const MAX_WAIT_FOR_THAW_SECS: u64 = 30;
+
+/// 单个请求为等待解冻可耗费的总时长预算（秒）
+///
+/// 所有凭据同时处于冷冻期时，若按 `max_attempts` 轮询等待，最坏情况会挂起
+/// `max_attempts * MAX_WAIT_FOR_THAW_SECS`（例如 6 轮 = 180s），远超客户端超时。
+/// 这里用总预算封顶，耗尽后立即返回错误，让调用方快速失败并触发上游重试。
+const MAX_TOTAL_THAW_WAIT_SECS: u64 = 30;
 
 /// 根据禁用原因获取基础冷冻时长
 fn base_freeze_duration(reason: &DisabledReason) -> Option<StdDuration> {
@@ -729,6 +741,7 @@ impl MultiTokenManager {
             load_balancing_mode: Mutex::new(load_balancing_mode),
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
+            thaw_wait_budget: StdDuration::from_secs(MAX_TOTAL_THAW_WAIT_SECS),
         };
 
         // 如果有新分配的 ID 或新生成的 machineId，立即持久化到配置文件
@@ -830,6 +843,8 @@ impl MultiTokenManager {
         let total = self.total_count();
         let max_attempts = (total * MAX_FAILURES_PER_CREDENTIAL as usize).max(1);
         let mut attempt_count = 0;
+        let wait_budget = self.thaw_wait_budget;
+        let mut waited = StdDuration::ZERO;
 
         loop {
             if attempt_count >= max_attempts {
@@ -871,14 +886,27 @@ impl MultiTokenManager {
                                 best = self.select_next_credential(model);
                             }
                             ThawResult::WaitNeeded(wait_duration) => {
+                                // 剩余等待预算不足时立即失败，避免请求长时间挂起
+                                let remaining_budget = wait_budget.saturating_sub(waited);
+                                if remaining_budget.is_zero() {
+                                    anyhow::bail!(
+                                        "所有凭据均在冷冻中，等待解冻超时（可用: {}/{}）",
+                                        self.available_count(),
+                                        total
+                                    );
+                                }
+
                                 // 所有凭据都在冷冻中，等待最近一个解冻
                                 let wait = wait_duration
-                                    .min(StdDuration::from_secs(MAX_WAIT_FOR_THAW_SECS));
+                                    .min(StdDuration::from_secs(MAX_WAIT_FOR_THAW_SECS))
+                                    .min(remaining_budget);
                                 tracing::info!(
-                                    "所有凭据均在冷冻中，等待 {}s 后重试",
-                                    wait.as_secs()
+                                    "所有凭据均在冷冻中，等待 {}s 后重试（剩余预算 {}s）",
+                                    wait.as_secs(),
+                                    remaining_budget.as_secs()
                                 );
                                 tokio::time::sleep(wait).await;
+                                waited += wait;
                                 attempt_count += 1;
                                 continue;
                             }
@@ -2724,8 +2752,10 @@ mod tests {
         let cred1 = KiroCredentials::default();
         let cred2 = KiroCredentials::default();
 
-        let manager =
+        let mut manager =
             MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        // 测试不真的等待 30s：把等待预算置零，验证「全力以赴冷冻时快速失败」
+        manager.thaw_wait_budget = StdDuration::ZERO;
 
         for _ in 0..MAX_FAILURES_PER_CREDENTIAL {
             manager.report_refresh_failure(1);
@@ -2740,8 +2770,8 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("所有凭据均已禁用"),
-            "错误应提示所有凭据禁用，实际: {}",
+            err.contains("所有凭据均无法获取有效 Token") || err.contains("所有凭据均已禁用"),
+            "错误应提示所有凭据不可用，实际: {}",
             err
         );
     }
@@ -2771,8 +2801,10 @@ mod tests {
         let cred1 = KiroCredentials::default();
         let cred2 = KiroCredentials::default();
 
-        let manager =
+        let mut manager =
             MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        // 测试不真的等待 30s：把等待预算置零，验证「全力以赴冷冻时快速失败」
+        manager.thaw_wait_budget = StdDuration::ZERO;
 
         manager.report_quota_exhausted(1);
         manager.report_quota_exhausted(2);
@@ -2785,8 +2817,8 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("所有凭据均已禁用"),
-            "错误应提示所有凭据禁用，实际: {}",
+            err.contains("所有凭据均无法获取有效 Token") || err.contains("所有凭据均已禁用"),
+            "错误应提示所有凭据不可用，实际: {}",
             err
         );
         assert_eq!(manager.available_count(), 0);

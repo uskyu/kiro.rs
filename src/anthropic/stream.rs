@@ -535,7 +535,10 @@ pub struct StreamContext {
 }
 
 impl StreamContext {
-    /// 创建启用thinking的StreamContext
+    /// 创建启用thinking的StreamContext（不启用缓存模拟）
+    ///
+    /// 保留为便捷构造函数；生产路径统一走 [`Self::new_with_thinking_and_cache`]。
+    #[allow(dead_code)]
     pub fn new_with_thinking(
         model: impl Into<String>,
         input_tokens: i32,
@@ -1236,7 +1239,10 @@ pub struct BufferedStreamContext {
 }
 
 impl BufferedStreamContext {
-    /// 创建缓冲流上下文
+    /// 创建缓冲流上下文（不启用缓存模拟）
+    ///
+    /// 保留为便捷构造函数；生产路径统一走 [`Self::new_with_cache`]。
+    #[allow(dead_code)]
     pub fn new(
         model: impl Into<String>,
         estimated_input_tokens: i32,

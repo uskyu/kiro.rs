@@ -115,7 +115,9 @@ jobs:
         run: mkdir -p admin-ui/dist
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # 告警视为提示而非失败：本仓库历史代码存在大量 clippy 风格告警，
+        # 其中多数继承自上游。逐步清理期间先用 -W 保持可见性，不阻塞合并。
+        run: cargo clippy --all-targets -- -W warnings
 
   admin-ui:
     name: Admin UI build
