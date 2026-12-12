@@ -106,6 +106,8 @@ impl AdminService {
                 refresh_failure_count: entry.refresh_failure_count,
                 disabled_reason: entry.disabled_reason,
                 endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
+                freeze_remaining_secs: entry.freeze_remaining_secs,
+                freeze_count: entry.freeze_count,
             })
             .collect();
 
@@ -292,6 +294,31 @@ impl AdminService {
         Ok(())
     }
 
+    /// 更新凭据配置
+    pub fn update_credential(
+        &self,
+        id: u64,
+        req: super::types::UpdateCredentialRequest,
+    ) -> Result<(), AdminServiceError> {
+        self.token_manager
+            .update_credential(
+                id,
+                req.proxy_url,
+                req.proxy_username,
+                req.proxy_password,
+                req.endpoint,
+                req.auth_region,
+                req.api_region,
+                req.machine_id,
+            )
+            .map_err(|e| self.classify_error(e, id))
+    }
+
+    /// 批量导出凭据原始信息
+    pub fn export_credentials(&self, ids: &[u64]) -> Vec<KiroCredentials> {
+        self.token_manager.export_credentials(ids)
+    }
+
     /// 获取负载均衡模式
     pub fn get_load_balancing_mode(&self) -> LoadBalancingModeResponse {
         LoadBalancingModeResponse {
@@ -336,7 +363,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -373,7 +402,11 @@ impl AdminService {
         req: SetModelSystemPromptsRequest,
     ) -> Result<ModelSystemPromptsResponse, AdminServiceError> {
         let prompts = req.model_system_prompts;
-        let position = if req.system_prompt_position == "append" { "append".to_string() } else { "prepend".to_string() };
+        let position = if req.system_prompt_position == "append" {
+            "append".to_string()
+        } else {
+            "prepend".to_string()
+        };
 
         // 持久化到配置文件
         let config_path = self
@@ -381,7 +414,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -413,6 +448,16 @@ impl AdminService {
             .force_refresh_token_for(id)
             .await
             .map_err(|e| self.classify_balance_error(e, id))
+    }
+
+    /// 读取冷冻策略（以 token_manager 内的实际值为准）
+    pub fn get_freeze_policy(&self) -> crate::kiro::token_manager::FreezePolicy {
+        self.token_manager.get_freeze_policy()
+    }
+
+    /// 更新冷冻策略，立即生效
+    pub fn set_freeze_policy(&self, policy: crate::kiro::token_manager::FreezePolicy) {
+        self.token_manager.set_freeze_policy(policy);
     }
 
     /// 获取缓存模拟配置
@@ -483,8 +528,10 @@ impl AdminService {
             }
         }
         if req.random_multiplier {
-            if req.input_multiplier_min < 0.01 || req.input_multiplier_min > 1.0
-                || req.input_multiplier_max < 0.01 || req.input_multiplier_max > 1.0
+            if req.input_multiplier_min < 0.01
+                || req.input_multiplier_min > 1.0
+                || req.input_multiplier_max < 0.01
+                || req.input_multiplier_max > 1.0
             {
                 return Err(AdminServiceError::InvalidCredential(
                     "随机倍率区间必须在 0.01 到 1.0 之间".to_string(),
@@ -495,8 +542,10 @@ impl AdminService {
                     "input 随机倍率下限不能大于上限".to_string(),
                 ));
             }
-            if req.output_multiplier_min < 0.01 || req.output_multiplier_min > 1.0
-                || req.output_multiplier_max < 0.01 || req.output_multiplier_max > 1.0
+            if req.output_multiplier_min < 0.01
+                || req.output_multiplier_min > 1.0
+                || req.output_multiplier_max < 0.01
+                || req.output_multiplier_max > 1.0
             {
                 return Err(AdminServiceError::InvalidCredential(
                     "随机倍率区间必须在 0.01 到 1.0 之间".to_string(),
@@ -535,7 +584,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -716,7 +767,8 @@ impl AdminService {
         let msg = e.to_string();
         if msg.contains("不存在") {
             AdminServiceError::NotFound { id }
-        } else if msg.contains("只能删除已禁用的凭据") || msg.contains("请先禁用凭据") {
+        } else if msg.contains("只能删除已禁用的凭据") || msg.contains("请先禁用凭据")
+        {
             AdminServiceError::InvalidCredential(msg)
         } else {
             AdminServiceError::InternalError(msg)

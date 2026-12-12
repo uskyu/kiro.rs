@@ -14,6 +14,8 @@ import { KamImportDialog } from '@/components/kam-import-dialog'
 import { BatchVerifyDialog, type VerifyResult } from '@/components/batch-verify-dialog'
 import { CacheSimulationPanel } from '@/components/cache-simulation-panel'
 import { ModelPromptsPanel } from '@/components/model-prompts-panel'
+import { FreezeConfigPanel } from '@/components/freeze-config-panel'
+import { EditCredentialDialog } from '@/components/edit-credential-dialog'
 import { useCredentials, useDeleteCredential, useResetFailure, useLoadBalancingMode, useSetLoadBalancingMode, useSystemPrompt, useSetSystemPrompt, useStats } from '@/hooks/use-credentials'
 import { getCredentialBalance, forceRefreshToken } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
@@ -31,6 +33,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const [kamImportDialogOpen, setKamImportDialogOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [verifyDialogOpen, setVerifyDialogOpen] = useState(false)
+  const [editDialogOpen, setEditDialogOpen] = useState(false)
+  const [editingCredential, setEditingCredential] = useState<import('@/types/api').CredentialStatusItem | null>(null)
   const [verifying, setVerifying] = useState(false)
   const [verifyProgress, setVerifyProgress] = useState({ current: 0, total: 0 })
   const [verifyResults, setVerifyResults] = useState<Map<number, VerifyResult>>(new Map())
@@ -125,6 +129,11 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const handleViewBalance = (id: number) => {
     setSelectedCredentialId(id)
     setBalanceDialogOpen(true)
+  }
+
+  const handleEditCredential = (credential: import('@/types/api').CredentialStatusItem) => {
+    setEditingCredential(credential)
+    setEditDialogOpen(true)
   }
 
   const handleRefresh = () => {
@@ -414,6 +423,70 @@ export function Dashboard({ onLogout }: DashboardProps) {
     }
   }
 
+  // 批量导出凭据
+  const handleBatchExport = async () => {
+    if (selectedIds.size === 0) {
+      toast.error('请先选择要导出的凭据')
+      return
+    }
+
+    try {
+      const { exportCredentials } = await import('@/api/credentials')
+      const ids = Array.from(selectedIds)
+      const credentials = await exportCredentials(ids)
+
+      if (credentials.length === 0) {
+        toast.error('没有找到可导出的凭据')
+        return
+      }
+
+      // 生成 JSON 文件并下载
+      const json = JSON.stringify(credentials, null, 2)
+      const blob = new Blob([json], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `credentials-export-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+
+      toast.success(`已导出 ${credentials.length} 个凭据`)
+    } catch (error) {
+      toast.error('导出失败: ' + extractErrorMessage(error))
+    }
+  }
+
+  // 导出全部凭据
+  const handleExportAll = async () => {
+    if (!data?.credentials || data.credentials.length === 0) {
+      toast.error('没有可导出的凭据')
+      return
+    }
+
+    try {
+      const { exportCredentials } = await import('@/api/credentials')
+      const ids = data.credentials.map(c => c.id)
+      const credentials = await exportCredentials(ids)
+
+      const json = JSON.stringify(credentials, null, 2)
+      const blob = new Blob([json], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `credentials-all-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+
+      toast.success(`已导出全部 ${credentials.length} 个凭据`)
+    } catch (error) {
+      toast.error('导出失败: ' + extractErrorMessage(error))
+    }
+  }
+
   // 批量验活
   const handleBatchVerify = async () => {
     if (selectedIds.size === 0) {
@@ -698,6 +771,9 @@ export function Dashboard({ onLogout }: DashboardProps) {
         {/* 缓存模拟调控面板 */}
         <CacheSimulationPanel />
 
+        {/* 冷冻/解冻配置面板 */}
+        <FreezeConfigPanel />
+
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-4">
@@ -741,6 +817,10 @@ export function Dashboard({ onLogout }: DashboardProps) {
                     <Trash2 className="h-4 w-4 mr-2" />
                     批量删除
                   </Button>
+                  <Button onClick={handleBatchExport} size="sm" variant="outline">
+                    <Save className="h-4 w-4 mr-2" />
+                    导出选中
+                  </Button>
                 </>
               )}
               {verifying && !verifyDialogOpen && (
@@ -781,6 +861,12 @@ export function Dashboard({ onLogout }: DashboardProps) {
                 <Upload className="h-4 w-4 mr-2" />
                 批量导入
               </Button>
+              {data?.credentials && data.credentials.length > 0 && (
+                <Button onClick={handleExportAll} size="sm" variant="outline">
+                  <Save className="h-4 w-4 mr-2" />
+                  导出全部
+                </Button>
+              )}
               <Button onClick={() => setAddDialogOpen(true)} size="sm">
                 <Plus className="h-4 w-4 mr-2" />
                 添加凭据
@@ -801,6 +887,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
                     key={credential.id}
                     credential={credential}
                     onViewBalance={handleViewBalance}
+                    onEdit={handleEditCredential}
                     selected={selectedIds.has(credential.id)}
                     onToggleSelect={() => toggleSelect(credential.id)}
                     balance={balanceMap.get(credential.id) || null}
@@ -871,6 +958,13 @@ export function Dashboard({ onLogout }: DashboardProps) {
         progress={verifyProgress}
         results={verifyResults}
         onCancel={handleCancelVerify}
+      />
+
+      {/* 编辑凭据对话框 */}
+      <EditCredentialDialog
+        credential={editingCredential}
+        open={editDialogOpen}
+        onOpenChange={setEditDialogOpen}
       />
     </div>
   )

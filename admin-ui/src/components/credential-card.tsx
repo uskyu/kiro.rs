@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { toast } from 'sonner'
-import { RefreshCw, ChevronUp, ChevronDown, Wallet, Trash2, Loader2 } from 'lucide-react'
+import { RefreshCw, ChevronUp, ChevronDown, Wallet, Trash2, Loader2, Timer, Pencil } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -27,6 +27,7 @@ import {
 interface CredentialCardProps {
   credential: CredentialStatusItem
   onViewBalance: (id: number) => void
+  onEdit: (credential: CredentialStatusItem) => void
   selected: boolean
   onToggleSelect: () => void
   balance: BalanceResponse | null
@@ -52,6 +53,7 @@ function formatLastUsed(lastUsedAt: string | null): string {
 export function CredentialCard({
   credential,
   onViewBalance,
+  onEdit,
   selected,
   onToggleSelect,
   balance,
@@ -60,6 +62,20 @@ export function CredentialCard({
   const [editingPriority, setEditingPriority] = useState(false)
   const [priorityValue, setPriorityValue] = useState(String(credential.priority))
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  const [freezeCountdown, setFreezeCountdown] = useState(credential.freezeRemainingSecs || 0)
+
+  // 冷冻倒计时
+  useEffect(() => {
+    setFreezeCountdown(credential.freezeRemainingSecs || 0)
+  }, [credential.freezeRemainingSecs])
+
+  useEffect(() => {
+    if (freezeCountdown <= 0) return
+    const timer = setInterval(() => {
+      setFreezeCountdown((prev) => Math.max(0, prev - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [freezeCountdown > 0])
 
   const setDisabled = useSetDisabled()
   const setPriority = useSetPriority()
@@ -158,6 +174,13 @@ export function CredentialCard({
                 )}
                 {credential.disabled && (
                   <Badge variant="destructive">已禁用</Badge>
+                )}
+                {credential.disabled && freezeCountdown > 0 && (
+                  <Badge variant="warning" className="flex items-center gap-1">
+                    <Timer className="h-3 w-3" />
+                    {freezeCountdown}s
+                    {credential.freezeCount > 0 && ` (${credential.freezeCount}次)`}
+                  </Badge>
                 )}
                 {credential.disabled && credential.disabledReason && (
                   <Badge variant="outline">{credential.disabledReason}</Badge>
@@ -358,6 +381,14 @@ export function CredentialCard({
             >
               <Wallet className="h-4 w-4 mr-1" />
               查看余额
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onEdit(credential)}
+            >
+              <Pencil className="h-4 w-4 mr-1" />
+              编辑
             </Button>
             <Button
               size="sm"

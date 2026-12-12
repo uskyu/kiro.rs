@@ -352,10 +352,7 @@ pub(crate) async fn get_usage_limits(
         "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
         os_name, node_version, kiro_version, machine_id
     );
-    let amz_user_agent = format!(
-        "aws-sdk-js/1.0.0 KiroIDE-{}-{}",
-        kiro_version, machine_id
-    );
+    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
@@ -414,6 +411,12 @@ struct CredentialEntry {
     success_count: u64,
     /// 最后一次 API 调用时间（RFC3339 格式）
     last_used_at: Option<String>,
+    /// 冷冻开始时间（禁用时记录）
+    frozen_at: Option<Instant>,
+    /// 当前冷冻时长（指数退避）
+    freeze_duration: StdDuration,
+    /// 连续冷冻次数（用于指数退避计算）
+    freeze_count: u32,
 }
 
 /// 禁用原因
@@ -431,6 +434,16 @@ enum DisabledReason {
     InvalidRefreshToken,
     /// 凭据配置无效（如 authMethod=api_key 但缺少 kiroApiKey）
     InvalidConfig,
+}
+
+/// 解冻尝试结果
+enum ThawResult {
+    /// 至少有一个凭据被解冻
+    Thawed,
+    /// 所有可恢复凭据仍在冷冻中，返回最短剩余等待时间
+    WaitNeeded(StdDuration),
+    /// 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
+    NoneRecoverable,
 }
 
 /// 统计数据持久化条目
@@ -487,6 +500,12 @@ pub struct CredentialEntrySnapshot {
     /// 端点名称（未显式配置时返回 None，由 Admin 层回退到默认值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// 冷冻剩余秒数（0 = 未冷冻或已解冻）
+    #[serde(default)]
+    pub freeze_remaining_secs: u64,
+    /// 连续冷冻次数
+    #[serde(default)]
+    pub freeze_count: u32,
 }
 
 /// 凭据管理器状态快照
@@ -526,12 +545,115 @@ pub struct MultiTokenManager {
     last_stats_save_at: Mutex<Option<Instant>>,
     /// 统计数据是否有未落盘更新
     stats_dirty: AtomicBool,
+    /// 单请求等待解冻的总预算，默认 [`MAX_TOTAL_THAW_WAIT_SECS`]
+    ///
+    /// 抽成字段便于测试把预算设为 0，直接验证「全力凭据冷冻时快速失败」的行为，
+    /// 而不必在测试里真的等待 30 秒。
+    thaw_wait_budget: StdDuration,
+    /// 冷冻策略（Admin 可动态修改，决定各原因的基础/最大冷冻时长）
+    freeze_policy: Mutex<FreezePolicy>,
 }
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
 /// 统计数据持久化防抖间隔
 const STATS_SAVE_DEBOUNCE: StdDuration = StdDuration::from_secs(30);
+
+/// 冷冻配置：各禁用原因的基础冷冻时长（秒）
+const FREEZE_BASE_SECS_TOO_MANY_FAILURES: u64 = 30;
+const FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES: u64 = 60;
+const FREEZE_BASE_SECS_QUOTA_EXCEEDED: u64 = 300;
+const FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN: u64 = 120;
+
+/// 冷冻配置：各禁用原因的最大冷冻时长（秒）
+const FREEZE_MAX_SECS_TOO_MANY_FAILURES: u64 = 300;
+const FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES: u64 = 600;
+const FREEZE_MAX_SECS_QUOTA_EXCEEDED: u64 = 3600;
+const FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN: u64 = 1800;
+
+/// 单次等待解冻的最长时长（秒）
+const MAX_WAIT_FOR_THAW_SECS: u64 = 30;
+
+/// 单个请求为等待解冻可耗费的总时长预算（秒）
+///
+/// 所有凭据同时处于冷冻期时，若按 `max_attempts` 轮询等待，最坏情况会挂起
+/// `max_attempts * MAX_WAIT_FOR_THAW_SECS`（例如 6 轮 = 180s），远超客户端超时。
+/// 这里用总预算封顶，耗尽后立即返回错误，让调用方快速失败并触发上游重试。
+const MAX_TOTAL_THAW_WAIT_SECS: u64 = 30;
+
+/// 单个禁用原因的基础/最大冷冻时长（秒）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezeWindow {
+    pub base_secs: u64,
+    pub max_secs: u64,
+}
+
+/// 冷冻策略（可由 Admin 动态修改）
+///
+/// 与 Admin API `GET/PUT /api/admin/config/freeze` 的 JSON 结构一致，
+/// 改这里即可让界面上的冷冻参数真正作用于 `MultiTokenManager`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezePolicy {
+    pub too_many_failures: FreezeWindow,
+    pub too_many_refresh_failures: FreezeWindow,
+    pub quota_exceeded: FreezeWindow,
+    pub invalid_refresh_token: FreezeWindow,
+    /// 单次等待解冻的最长时长（秒）
+    pub max_wait_for_thaw_secs: u64,
+}
+
+impl Default for FreezePolicy {
+    fn default() -> Self {
+        Self {
+            too_many_failures: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_TOO_MANY_FAILURES,
+                max_secs: FREEZE_MAX_SECS_TOO_MANY_FAILURES,
+            },
+            too_many_refresh_failures: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES,
+                max_secs: FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES,
+            },
+            quota_exceeded: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_QUOTA_EXCEEDED,
+                max_secs: FREEZE_MAX_SECS_QUOTA_EXCEEDED,
+            },
+            invalid_refresh_token: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN,
+                max_secs: FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN,
+            },
+            max_wait_for_thaw_secs: MAX_WAIT_FOR_THAW_SECS,
+        }
+    }
+}
+
+impl FreezePolicy {
+    /// 取某个禁用原因的冷冻窗口；`None` 表示不自动解冻
+    fn window(&self, reason: &DisabledReason) -> Option<FreezeWindow> {
+        match reason {
+            DisabledReason::TooManyFailures => Some(self.too_many_failures),
+            DisabledReason::TooManyRefreshFailures => Some(self.too_many_refresh_failures),
+            DisabledReason::QuotaExceeded => Some(self.quota_exceeded),
+            DisabledReason::InvalidRefreshToken => Some(self.invalid_refresh_token),
+            // Manual 和 InvalidConfig 不自动解冻
+            DisabledReason::Manual | DisabledReason::InvalidConfig => None,
+        }
+    }
+
+    /// 基础冷冻时长
+    fn base(&self, reason: &DisabledReason) -> Option<StdDuration> {
+        self.window(reason)
+            .map(|w| StdDuration::from_secs(w.base_secs))
+    }
+
+    /// 最大冷冻时长
+    fn max(&self, reason: &DisabledReason) -> StdDuration {
+        self.window(reason)
+            .map(|w| StdDuration::from_secs(w.max_secs))
+            .unwrap_or_else(|| StdDuration::from_secs(300))
+    }
+}
 
 /// API 调用上下文
 ///
@@ -599,6 +721,9 @@ impl MultiTokenManager {
                     },
                     success_count: 0,
                     last_used_at: None,
+                    frozen_at: None,
+                    freeze_duration: StdDuration::ZERO,
+                    freeze_count: 0,
                 }
             })
             .collect();
@@ -655,6 +780,8 @@ impl MultiTokenManager {
             load_balancing_mode: Mutex::new(load_balancing_mode),
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
+            thaw_wait_budget: StdDuration::from_secs(MAX_TOTAL_THAW_WAIT_SECS),
+            freeze_policy: Mutex::new(FreezePolicy::default()),
         };
 
         // 如果有新分配的 ID 或新生成的 machineId，立即持久化到配置文件
@@ -756,6 +883,8 @@ impl MultiTokenManager {
         let total = self.total_count();
         let max_attempts = (total * MAX_FAILURES_PER_CREDENTIAL as usize).max(1);
         let mut attempt_count = 0;
+        let wait_budget = self.thaw_wait_budget;
+        let mut waited = StdDuration::ZERO;
 
         loop {
             if attempt_count >= max_attempts {
@@ -788,24 +917,51 @@ impl MultiTokenManager {
                     // 当前凭据不可用或 balanced 模式，根据负载均衡策略选择
                     let mut best = self.select_next_credential(model);
 
-                    // 没有可用凭据：如果是"自动禁用导致全灭"，做一次类似重启的自愈
+                    // 没有可用凭据：尝试自动解冻冷冻期已到的凭据
                     if best.is_none() {
-                        let mut entries = self.entries.lock();
-                        if entries.iter().any(|e| {
-                            e.disabled && e.disabled_reason == Some(DisabledReason::TooManyFailures)
-                        }) {
-                            tracing::warn!(
-                                "所有凭据均已被自动禁用，执行自愈：重置失败计数并重新启用（等价于重启）"
-                            );
-                            for e in entries.iter_mut() {
-                                if e.disabled_reason == Some(DisabledReason::TooManyFailures) {
-                                    e.disabled = false;
-                                    e.disabled_reason = None;
-                                    e.failure_count = 0;
-                                }
+                        let thaw_result = self.try_thaw_frozen_credentials(model);
+                        match thaw_result {
+                            ThawResult::Thawed => {
+                                // 有凭据被解冻，重新选择
+                                best = self.select_next_credential(model);
                             }
-                            drop(entries);
-                            best = self.select_next_credential(model);
+                            ThawResult::WaitNeeded(wait_duration) => {
+                                // 剩余等待预算不足时立即失败，避免请求长时间挂起
+                                let remaining_budget = wait_budget.saturating_sub(waited);
+                                if remaining_budget.is_zero() {
+                                    anyhow::bail!(
+                                        "所有凭据均在冷冻中，等待解冻超时（可用: {}/{}）",
+                                        self.available_count(),
+                                        total
+                                    );
+                                }
+
+                                // 所有凭据都在冷冻中，等待最近一个解冻
+                                let single_wait_cap =
+                                    self.freeze_policy.lock().max_wait_for_thaw_secs;
+                                let wait = wait_duration
+                                    .min(StdDuration::from_secs(single_wait_cap))
+                                    .min(remaining_budget);
+                                tracing::info!(
+                                    "所有凭据均在冷冻中，等待 {}s 后重试（剩余预算 {}s）",
+                                    wait.as_secs(),
+                                    remaining_budget.as_secs()
+                                );
+                                tokio::time::sleep(wait).await;
+                                waited += wait;
+                                attempt_count += 1;
+                                continue;
+                            }
+                            ThawResult::NoneRecoverable => {
+                                // 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
+                                let entries = self.entries.lock();
+                                let available = entries.iter().filter(|e| !e.disabled).count();
+                                anyhow::bail!(
+                                    "所有凭据均已禁用且不可自动恢复（{}/{}）",
+                                    available,
+                                    total
+                                );
+                            }
                         }
                     }
 
@@ -815,12 +971,11 @@ impl MultiTokenManager {
                         *current_id = new_id;
                         (new_id, new_creds)
                     } else {
-                        let entries = self.entries.lock();
-                        // 注意：必须在 bail! 之前计算 available_count，
-                        // 因为 available_count() 会尝试获取 entries 锁，
-                        // 而此时我们已经持有该锁，会导致死锁
-                        let available = entries.iter().filter(|e| !e.disabled).count();
-                        anyhow::bail!("所有凭据均已禁用（{}/{}）", available, total);
+                        // 解冻后仍然没有可用凭据（可能是 opus 模型过滤导致）
+                        // 再等一轮
+                        attempt_count += 1;
+                        tokio::time::sleep(StdDuration::from_secs(1)).await;
+                        continue;
                     }
                 }
             };
@@ -832,20 +987,112 @@ impl MultiTokenManager {
                 }
                 Err(e) => {
                     // refreshToken 永久失效 → 立即禁用，不累计重试
-                    let has_available =
-                        if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
-                            tracing::warn!("凭据 #{} refreshToken 永久失效: {}", id, e);
-                            self.report_refresh_token_invalid(id)
-                        } else {
-                            tracing::warn!("凭据 #{} Token 刷新失败: {}", id, e);
-                            self.report_refresh_failure(id)
-                        };
+                    let has_available = if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+                        tracing::warn!("凭据 #{} refreshToken 永久失效: {}", id, e);
+                        self.report_refresh_token_invalid(id)
+                    } else {
+                        tracing::warn!("凭据 #{} Token 刷新失败: {}", id, e);
+                        self.report_refresh_failure(id)
+                    };
                     attempt_count += 1;
                     if !has_available {
-                        anyhow::bail!("所有凭据均已禁用（0/{}）", total);
+                        // 所有凭据都禁用了，但不直接 bail，让循环顶部的解冻逻辑处理
+                        continue;
                     }
                 }
             }
+        }
+    }
+
+    /// 尝试解冻冷冻期已到的凭据
+    ///
+    /// 返回解冻结果：
+    /// - Thawed: 至少有一个凭据被解冻
+    /// - WaitNeeded(duration): 所有凭据都在冷冻中，返回最短剩余等待时间
+    /// - NoneRecoverable: 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
+    fn try_thaw_frozen_credentials(&self, model: Option<&str>) -> ThawResult {
+        // 先取策略快照再锁 entries：避免持 entries 锁期间再获取 freeze_policy，
+        // 与 set_freeze_policy 形成反向锁序。
+        let policy = self.freeze_policy.lock().clone();
+        let mut entries = self.entries.lock();
+        let now = Instant::now();
+        let mut thawed_any = false;
+        let mut min_remaining = StdDuration::MAX;
+        let mut has_recoverable = false;
+
+        // 检查是否是 opus 模型
+        let is_opus = model
+            .map(|m| m.to_lowercase().contains("opus"))
+            .unwrap_or(false);
+
+        for entry in entries.iter_mut() {
+            if !entry.disabled {
+                continue;
+            }
+
+            // 跳过不支持当前模型的凭据
+            if is_opus && !entry.credentials.supports_opus() {
+                continue;
+            }
+
+            let reason = match entry.disabled_reason {
+                Some(r) => r,
+                None => continue,
+            };
+
+            // Manual 和 InvalidConfig 不自动解冻
+            if policy.window(&reason).is_none() {
+                continue;
+            }
+
+            has_recoverable = true;
+
+            // 检查冷冻期是否到了
+            if let Some(frozen_at) = entry.frozen_at {
+                let elapsed = now.duration_since(frozen_at);
+                if elapsed >= entry.freeze_duration {
+                    // 冷冻期到了，解冻
+                    entry.disabled = false;
+                    entry.disabled_reason = None;
+                    entry.failure_count = 0;
+                    entry.refresh_failure_count = 0;
+                    entry.frozen_at = None;
+                    // 注意：freeze_count 和 freeze_duration 保留，
+                    // 如果再次失败会用更长的冷冻时间
+                    thawed_any = true;
+                    tracing::info!(
+                        "凭据 #{} 冷冻期已到（{}s），自动解冻（第 {} 次冷冻后）",
+                        entry.id,
+                        entry.freeze_duration.as_secs(),
+                        entry.freeze_count
+                    );
+                } else {
+                    // 还没到，计算剩余时间
+                    let remaining = entry.freeze_duration - elapsed;
+                    if remaining < min_remaining {
+                        min_remaining = remaining;
+                    }
+                }
+            } else {
+                // 没有 frozen_at 但是 disabled（异常状态），直接解冻
+                entry.disabled = false;
+                entry.disabled_reason = None;
+                entry.failure_count = 0;
+                entry.refresh_failure_count = 0;
+                thawed_any = true;
+                tracing::warn!(
+                    "凭据 #{} 处于异常禁用状态（无冷冻时间），强制解冻",
+                    entry.id
+                );
+            }
+        }
+
+        if thawed_any {
+            ThawResult::Thawed
+        } else if has_recoverable {
+            ThawResult::WaitNeeded(min_remaining)
+        } else {
+            ThawResult::NoneRecoverable
         }
     }
 
@@ -1132,6 +1379,10 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.success_count += 1;
                 entry.last_used_at = Some(Utc::now().to_rfc3339());
+                // 成功后重置冷冻计数，表示凭据完全恢复
+                entry.freeze_count = 0;
+                entry.frozen_at = None;
+                entry.freeze_duration = StdDuration::ZERO;
                 tracing::debug!(
                     "凭据 #{} API 调用成功（累计 {} 次）",
                     id,
@@ -1175,9 +1426,26 @@ impl MultiTokenManager {
             );
 
             if failure_count >= MAX_FAILURES_PER_CREDENTIAL {
+                let reason = DisabledReason::TooManyFailures;
                 entry.disabled = true;
-                entry.disabled_reason = Some(DisabledReason::TooManyFailures);
-                tracing::error!("凭据 #{} 已连续失败 {} 次，已被禁用", id, failure_count);
+                entry.disabled_reason = Some(reason);
+                // 设置冷冻参数
+                let policy = self.freeze_policy.lock().clone();
+                let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(30));
+                let max = policy.max(&reason);
+                let duration = base
+                    .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                    .min(max);
+                entry.frozen_at = Some(Instant::now());
+                entry.freeze_duration = duration;
+                entry.freeze_count += 1;
+                tracing::error!(
+                    "凭据 #{} 已连续失败 {} 次，已被冷冻 {}s（第 {} 次冷冻）",
+                    id,
+                    failure_count,
+                    duration.as_secs(),
+                    entry.freeze_count
+                );
 
                 // 切换到优先级最高的可用凭据
                 if let Some(next) = entries
@@ -1222,13 +1490,28 @@ impl MultiTokenManager {
                 return entries.iter().any(|e| !e.disabled);
             }
 
+            let reason = DisabledReason::QuotaExceeded;
             entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
+            entry.disabled_reason = Some(reason);
             entry.last_used_at = Some(Utc::now().to_rfc3339());
-            // 设为阈值，便于在管理面板中直观看到该凭据已不可用
             entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
+            // 设置冷冻参数
+            let policy = self.freeze_policy.lock().clone();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(300));
+            let max = policy.max(&reason);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
+            entry.frozen_at = Some(Instant::now());
+            entry.freeze_duration = duration;
+            entry.freeze_count += 1;
 
-            tracing::error!("凭据 #{} 额度已用尽（MONTHLY_REQUEST_COUNT），已被禁用", id);
+            tracing::error!(
+                "凭据 #{} 额度已用尽，已被冷冻 {}s（第 {} 次冷冻）",
+                id,
+                duration.as_secs(),
+                entry.freeze_count
+            );
 
             // 切换到优先级最高的可用凭据
             if let Some(next) = entries
@@ -1285,13 +1568,26 @@ impl MultiTokenManager {
                 return entries.iter().any(|e| !e.disabled);
             }
 
+            let reason = DisabledReason::TooManyRefreshFailures;
             entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::TooManyRefreshFailures);
+            entry.disabled_reason = Some(reason);
+            // 设置冷冻参数
+            let policy = self.freeze_policy.lock().clone();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(60));
+            let max = policy.max(&reason);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
+            entry.frozen_at = Some(Instant::now());
+            entry.freeze_duration = duration;
+            entry.freeze_count += 1;
 
             tracing::error!(
-                "凭据 #{} Token 已连续刷新失败 {} 次，已被禁用",
+                "凭据 #{} Token 已连续刷新失败 {} 次，已被冷冻 {}s（第 {} 次冷冻）",
                 id,
-                refresh_failure_count
+                refresh_failure_count,
+                duration.as_secs(),
+                entry.freeze_count
             );
 
             if let Some(next) = entries
@@ -1333,13 +1629,26 @@ impl MultiTokenManager {
                 return entries.iter().any(|e| !e.disabled);
             }
 
+            let reason = DisabledReason::InvalidRefreshToken;
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.disabled = true;
-            entry.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+            entry.disabled_reason = Some(reason);
+            // 设置冷冻参数
+            let policy = self.freeze_policy.lock().clone();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(120));
+            let max = policy.max(&reason);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
+            entry.frozen_at = Some(Instant::now());
+            entry.freeze_duration = duration;
+            entry.freeze_count += 1;
 
             tracing::error!(
-                "凭据 #{} refreshToken 已失效 (invalid_grant)，已立即禁用",
-                id
+                "凭据 #{} refreshToken 已失效，已被冷冻 {}s（第 {} 次冷冻）",
+                id,
+                duration.as_secs(),
+                entry.freeze_count
             );
 
             if let Some(next) = entries
@@ -1411,7 +1720,8 @@ impl MultiTokenManager {
                         Some("api_key".to_string())
                     } else {
                         e.credentials.auth_method.as_deref().map(|m| {
-                            if m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("iam") {
+                            if m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("iam")
+                            {
                                 "idc".to_string()
                             } else {
                                 m.to_string()
@@ -1445,15 +1755,30 @@ impl MultiTokenManager {
                     has_proxy: e.credentials.proxy_url.is_some(),
                     proxy_url: e.credentials.proxy_url.clone(),
                     refresh_failure_count: e.refresh_failure_count,
-                    disabled_reason: e.disabled_reason.map(|r| match r {
-                        DisabledReason::Manual => "Manual",
-                        DisabledReason::TooManyFailures => "TooManyFailures",
-                        DisabledReason::TooManyRefreshFailures => "TooManyRefreshFailures",
-                        DisabledReason::QuotaExceeded => "QuotaExceeded",
-                        DisabledReason::InvalidRefreshToken => "InvalidRefreshToken",
-                        DisabledReason::InvalidConfig => "InvalidConfig",
-                    }.to_string()),
+                    disabled_reason: e.disabled_reason.map(|r| {
+                        match r {
+                            DisabledReason::Manual => "Manual",
+                            DisabledReason::TooManyFailures => "TooManyFailures",
+                            DisabledReason::TooManyRefreshFailures => "TooManyRefreshFailures",
+                            DisabledReason::QuotaExceeded => "QuotaExceeded",
+                            DisabledReason::InvalidRefreshToken => "InvalidRefreshToken",
+                            DisabledReason::InvalidConfig => "InvalidConfig",
+                        }
+                        .to_string()
+                    }),
                     endpoint: e.credentials.endpoint.clone(),
+                    freeze_remaining_secs: e
+                        .frozen_at
+                        .map(|frozen_at| {
+                            let elapsed = Instant::now().duration_since(frozen_at);
+                            if elapsed >= e.freeze_duration {
+                                0
+                            } else {
+                                (e.freeze_duration - elapsed).as_secs()
+                            }
+                        })
+                        .unwrap_or(0),
+                    freeze_count: e.freeze_count,
                 })
                 .collect(),
             current_id,
@@ -1472,12 +1797,18 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
             entry.disabled = disabled;
             if !disabled {
-                // 启用时重置失败计数
+                // 启用时重置失败计数和冷冻状态
                 entry.failure_count = 0;
                 entry.refresh_failure_count = 0;
                 entry.disabled_reason = None;
+                entry.frozen_at = None;
+                entry.freeze_duration = StdDuration::ZERO;
+                entry.freeze_count = 0;
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
+                // Manual 禁用不设置冷冻（不自动解冻）
+                entry.frozen_at = None;
+                entry.freeze_duration = StdDuration::ZERO;
             }
         }
         // 持久化更改
@@ -1514,15 +1845,16 @@ impl MultiTokenManager {
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
             if entry.disabled_reason == Some(DisabledReason::InvalidConfig) {
-                anyhow::bail!(
-                    "凭据 #{} 因配置无效被禁用，请修正配置后重启服务",
-                    id
-                );
+                anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
             }
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
             entry.disabled = false;
             entry.disabled_reason = None;
+            // 重置冷冻状态
+            entry.frozen_at = None;
+            entry.freeze_duration = StdDuration::ZERO;
+            entry.freeze_count = 0;
         }
         // 持久化更改
         self.persist_credentials()?;
@@ -1602,7 +1934,8 @@ impl MultiTokenManager {
         };
 
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        let usage_limits = get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref()).await?;
+        let usage_limits =
+            get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref()).await?;
 
         // 更新订阅等级到凭据（仅在发生变化时持久化）
         if let Some(subscription_title) = usage_limits.subscription_title() {
@@ -1611,8 +1944,7 @@ impl MultiTokenManager {
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                     let old_title = entry.credentials.subscription_title.clone();
                     if old_title.as_deref() != Some(subscription_title) {
-                        entry.credentials.subscription_title =
-                            Some(subscription_title.to_string());
+                        entry.credentials.subscription_title = Some(subscription_title.to_string());
                         tracing::info!(
                             "凭据 #{} 订阅等级已更新: {:?} -> {}",
                             id,
@@ -1757,6 +2089,9 @@ impl MultiTokenManager {
                 disabled_reason: None,
                 success_count: 0,
                 last_used_at: None,
+                frozen_at: None,
+                freeze_duration: StdDuration::ZERO,
+                freeze_count: 0,
             });
         }
 
@@ -1833,6 +2168,76 @@ impl MultiTokenManager {
         Ok(())
     }
 
+    /// 更新凭据配置字段（Admin API）
+    ///
+    /// 允许修改代理、端点、区域等运行时配置，不允许修改核心认证字段。
+    /// 修改后立即持久化到凭据文件。
+    pub fn update_credential(
+        &self,
+        id: u64,
+        proxy_url: Option<Option<String>>,
+        proxy_username: Option<Option<String>>,
+        proxy_password: Option<Option<String>>,
+        endpoint: Option<Option<String>>,
+        auth_region: Option<Option<String>>,
+        api_region: Option<Option<String>>,
+        machine_id: Option<Option<String>>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            // 更新各字段（Option<Option<String>>: None=不修改, Some(None)=清空, Some(Some(v))=设置）
+            if let Some(v) = proxy_url {
+                entry.credentials.proxy_url = v;
+            }
+            if let Some(v) = proxy_username {
+                entry.credentials.proxy_username = v;
+            }
+            if let Some(v) = proxy_password {
+                entry.credentials.proxy_password = v;
+            }
+            if let Some(v) = endpoint {
+                entry.credentials.endpoint = v;
+            }
+            if let Some(v) = auth_region {
+                entry.credentials.auth_region = v;
+            }
+            if let Some(v) = api_region {
+                entry.credentials.api_region = v;
+            }
+            if let Some(v) = machine_id {
+                entry.credentials.machine_id = v;
+            }
+        }
+
+        // 持久化更改
+        self.persist_credentials()?;
+        tracing::info!("已更新凭据 #{} 配置", id);
+        Ok(())
+    }
+
+    /// 导出指定凭据的原始信息（Admin API）
+    ///
+    /// 返回凭据的 refresh_token、proxy 配置、region 等敏感信息，
+    /// 用于批量导出备份。
+    pub fn export_credentials(&self, ids: &[u64]) -> Vec<KiroCredentials> {
+        let entries = self.entries.lock();
+        ids.iter()
+            .filter_map(|id| {
+                entries.iter().find(|e| e.id == *id).map(|e| {
+                    let mut cred = e.credentials.clone();
+                    // 确保 id 字段被设置
+                    cred.id = Some(e.id);
+                    cred
+                })
+            })
+            .collect()
+    }
+
     /// 强制刷新指定凭据的 Token（Admin API）
     ///
     /// 无条件调用上游 API 重新获取 access token，不检查是否过期。
@@ -1852,8 +2257,7 @@ impl MultiTokenManager {
 
         // 无条件调用 refresh_token
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        let new_creds =
-            refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
+        let new_creds = refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
 
         // 更新 entries 中对应凭据
         {
@@ -1876,6 +2280,19 @@ impl MultiTokenManager {
     /// 获取负载均衡模式（Admin API）
     pub fn get_load_balancing_mode(&self) -> String {
         self.load_balancing_mode.lock().clone()
+    }
+
+    /// 读取当前冷冻策略（Admin API）
+    pub fn get_freeze_policy(&self) -> FreezePolicy {
+        self.freeze_policy.lock().clone()
+    }
+
+    /// 更新冷冻策略（Admin API）
+    ///
+    /// 立即影响后续的禁用判定与自动解冻，无需重启。
+    pub fn set_freeze_policy(&self, policy: FreezePolicy) {
+        let mut guard = self.freeze_policy.lock();
+        *guard = policy;
     }
 
     fn persist_load_balancing_mode(&self, mode: &str) -> anyhow::Result<()> {
@@ -2072,11 +2489,13 @@ mod tests {
 
         let result = manager.add_credential(duplicate).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("kiroApiKey 重复"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("kiroApiKey 重复")
+        );
     }
 
     #[tokio::test]
@@ -2090,11 +2509,13 @@ mod tests {
 
         let result = manager.add_credential(cred).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("kiroApiKey 为空"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("kiroApiKey 为空")
+        );
     }
 
     #[tokio::test]
@@ -2108,11 +2529,13 @@ mod tests {
 
         let result = manager.add_credential(cred).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("缺少 kiroApiKey"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("缺少 kiroApiKey")
+        );
     }
 
     #[tokio::test]
@@ -2277,21 +2700,14 @@ mod tests {
 
     #[test]
     fn test_set_load_balancing_mode_persists_to_config_file() {
-        let config_path = std::env::temp_dir().join(format!(
-            "kiro-load-balancing-{}.json",
-            uuid::Uuid::new_v4()
-        ));
+        let config_path =
+            std::env::temp_dir().join(format!("kiro-load-balancing-{}.json", uuid::Uuid::new_v4()));
         std::fs::write(&config_path, r#"{"loadBalancingMode":"priority"}"#).unwrap();
 
         let config = Config::load(&config_path).unwrap();
-        let manager = MultiTokenManager::new(
-            config,
-            vec![KiroCredentials::default()],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![KiroCredentials::default()], None, None, false)
+                .unwrap();
 
         manager
             .set_load_balancing_mode("balanced".to_string())
@@ -2327,14 +2743,26 @@ mod tests {
 
         assert_eq!(manager.available_count(), 0);
 
-        // 应触发自愈：重置失败计数并重新启用，避免必须重启进程
+        // 模拟冷冻期已过：将 frozen_at 设为过去
+        {
+            let mut entries = manager.entries.lock();
+            for e in entries.iter_mut() {
+                if e.frozen_at.is_some() {
+                    // 将 freeze_duration 设为 0，这样任何 elapsed 都 >= freeze_duration
+                    e.freeze_duration = StdDuration::ZERO;
+                }
+            }
+        }
+
+        // 应触发自动解冻：冷冻期已到，重置失败计数并重新启用
         let ctx = manager.acquire_context(None).await.unwrap();
         assert!(ctx.token == "t1" || ctx.token == "t2");
         assert_eq!(manager.available_count(), 2);
     }
 
     #[tokio::test]
-    async fn test_multi_token_manager_acquire_context_balanced_retries_until_bad_credential_disabled() {
+    async fn test_multi_token_manager_acquire_context_balanced_retries_until_bad_credential_disabled()
+     {
         let mut config = Config::default();
         config.load_balancing_mode = "balanced".to_string();
 
@@ -2386,8 +2814,10 @@ mod tests {
         let cred1 = KiroCredentials::default();
         let cred2 = KiroCredentials::default();
 
-        let manager =
+        let mut manager =
             MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        // 测试不真的等待 30s：把等待预算置零，验证「全力以赴冷冻时快速失败」
+        manager.thaw_wait_budget = StdDuration::ZERO;
 
         for _ in 0..MAX_FAILURES_PER_CREDENTIAL {
             manager.report_refresh_failure(1);
@@ -2395,10 +2825,17 @@ mod tests {
         }
         assert_eq!(manager.available_count(), 0);
 
-        let err = manager.acquire_context(None).await.err().unwrap().to_string();
+        let err = manager
+            .acquire_context(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
-            err.contains("所有凭据均已禁用"),
-            "错误应提示所有凭据禁用，实际: {}",
+            err.contains("所有凭据均无法获取有效 Token")
+                || err.contains("所有凭据均已禁用")
+                || err.contains("所有凭据均在冷冻中"),
+            "错误应提示所有凭据不可用，实际: {}",
             err
         );
     }
@@ -2428,17 +2865,26 @@ mod tests {
         let cred1 = KiroCredentials::default();
         let cred2 = KiroCredentials::default();
 
-        let manager =
+        let mut manager =
             MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        // 测试不真的等待 30s：把等待预算置零，验证「全力以赴冷冻时快速失败」
+        manager.thaw_wait_budget = StdDuration::ZERO;
 
         manager.report_quota_exhausted(1);
         manager.report_quota_exhausted(2);
         assert_eq!(manager.available_count(), 0);
 
-        let err = manager.acquire_context(None).await.err().unwrap().to_string();
+        let err = manager
+            .acquire_context(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
-            err.contains("所有凭据均已禁用"),
-            "错误应提示所有凭据禁用，实际: {}",
+            err.contains("所有凭据均无法获取有效 Token")
+                || err.contains("所有凭据均已禁用")
+                || err.contains("所有凭据均在冷冻中"),
+            "错误应提示所有凭据不可用，实际: {}",
             err
         );
         assert_eq!(manager.available_count(), 0);

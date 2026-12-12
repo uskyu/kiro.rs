@@ -6,8 +6,8 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use std::sync::Arc;
 use parking_lot::RwLock;
+use std::sync::Arc;
 
 use crate::kiro::provider::KiroProvider;
 use crate::model::config::CacheSimulationConfig;
@@ -31,8 +31,15 @@ pub fn create_router_with_provider(
     cache_simulation: Arc<RwLock<CacheSimulationConfig>>,
     concurrency: ConcurrencyCounter,
 ) -> Router {
-    let mut state = AppState::new(api_key, extract_thinking, default_system_prompt, system_prompt_position, model_system_prompts, cache_simulation)
-        .with_concurrency(concurrency);
+    let mut state = AppState::new(
+        api_key,
+        extract_thinking,
+        default_system_prompt,
+        system_prompt_position,
+        model_system_prompts,
+        cache_simulation,
+    )
+    .with_concurrency(concurrency);
     if let Some(provider) = kiro_provider {
         state = state.with_kiro_provider(provider);
     }
