@@ -448,7 +448,6 @@ impl SseStateManager {
         None
     }
 
-    /// 生成最终事件序列
     pub fn generate_final_events(&mut self, usage: serde_json::Value) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
@@ -1130,9 +1129,69 @@ impl StreamContext {
         events
     }
 
+    /// 流结束时兜底：把 thinking 缓冲中的残留内容作为 thinking 块发出去
+    ///
+    /// 正常路径下 `</thinking>` 到达时内容已逐块输出，此函数通常无内容可发。
+    /// 只有在流中途断开（上游截断、连接重置、超时）时才会有残留，
+    /// 否则这部分思考内容会被直接丢弃，客户端表现为「输出一半没了」。
+    fn flush_pending_thinking(&mut self) -> Vec<SseEvent> {
+        if self.thinking_buffer.is_empty() {
+            return Vec::new();
+        }
+
+        let pending = std::mem::take(&mut self.thinking_buffer);
+        tracing::warn!(
+            "流结束时 thinking 缓冲残留 {} 字节，作为 thinking 块补发",
+            pending.len()
+        );
+
+        let mut events = Vec::new();
+
+        // 确定 thinking 块索引：已有则复用，否则新建
+        let block_index = match self.thinking_block_index {
+            Some(idx) => idx,
+            None => {
+                let idx = self.state_manager.next_block_index();
+                self.thinking_block_index = Some(idx);
+                self.in_thinking_block = true;
+                events.extend(self.state_manager.handle_content_block_start(
+                    idx,
+                    "thinking",
+                    json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": { "type": "thinking", "thinking": "" }
+                    }),
+                ));
+                idx
+            }
+        };
+
+        if let Some(event) = self.state_manager.handle_content_block_delta(
+            block_index,
+            json!({
+                "type": "content_block_delta",
+                "index": block_index,
+                "delta": { "type": "thinking_delta", "thinking": pending }
+            }),
+        ) {
+            events.push(event);
+        }
+
+        // 块的 content_block_stop 由 generate_final_events 的收尾循环统一补齐，
+        // 这里不重复发送
+
+        events
+    }
+
     /// 生成最终事件序列
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
+
+        // 先把 thinking 缓冲区里剩余未输出的内容吐出去。
+        // 正常情况下 `</thinking>` 到达时已 flush；若上游在思考过程中断开，
+        // 残留内容会被直接丢弃，客户端看到的就是「输出一半没了」。
+        events.extend(self.flush_pending_thinking());
 
         // Flush thinking_buffer 中的剩余内容
         if self.thinking_enabled && !self.thinking_buffer.is_empty() {
