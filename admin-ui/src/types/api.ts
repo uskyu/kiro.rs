@@ -27,6 +27,8 @@ export interface CredentialStatusItem {
   refreshFailureCount: number
   disabledReason?: string
   endpoint: string
+  freezeRemainingSecs: number
+  freezeCount: number
 }
 
 // 余额响应
@@ -146,4 +148,31 @@ export interface AddCredentialResponse {
   message: string
   credentialId: number
   email?: string
+}
+
+// 冷冻配置（各禁用原因独立设置）
+export interface FreezeConfigItem {
+  baseSecs: number
+  maxSecs: number
+}
+
+export interface FreezeConfigResponse {
+  tooManyFailures: FreezeConfigItem
+  tooManyRefreshFailures: FreezeConfigItem
+  quotaExceeded: FreezeConfigItem
+  invalidRefreshToken: FreezeConfigItem
+  maxWaitForThawSecs: number
+}
+
+export type SetFreezeConfigRequest = FreezeConfigResponse
+
+// 更新凭据请求
+export interface UpdateCredentialRequest {
+  proxyUrl?: string | null
+  proxyUsername?: string | null
+  proxyPassword?: string | null
+  endpoint?: string | null
+  authRegion?: string | null
+  apiRegion?: string | null
+  machineId?: string | null
 }

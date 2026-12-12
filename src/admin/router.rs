@@ -7,11 +7,12 @@ use axum::{
 
 use super::{
     handlers::{
-        add_credential, delete_credential, force_refresh_token, get_all_credentials,
-        get_cache_simulation, get_credential_balance, get_load_balancing_mode,
-        get_model_system_prompts, get_stats, get_system_prompt, reset_failure_count,
-        set_cache_simulation, set_credential_disabled, set_credential_priority,
-        set_load_balancing_mode, set_model_system_prompts, set_system_prompt,
+        add_credential, delete_credential, export_credentials, force_refresh_token,
+        get_all_credentials, get_cache_simulation, get_credential_balance, get_freeze_config,
+        get_load_balancing_mode, get_model_system_prompts, get_stats, get_system_prompt,
+        reset_failure_count, set_cache_simulation, set_credential_disabled,
+        set_credential_priority, set_freeze_config, set_load_balancing_mode,
+        set_model_system_prompts, set_system_prompt, update_credential,
     },
     middleware::{AdminState, admin_auth_middleware},
 };
@@ -41,7 +42,8 @@ pub fn create_admin_router(state: AdminState) -> Router {
             "/credentials",
             get(get_all_credentials).post(add_credential),
         )
-        .route("/credentials/{id}", delete(delete_credential))
+        .route("/credentials/export", post(export_credentials))
+        .route("/credentials/{id}", delete(delete_credential).put(update_credential))
         .route("/credentials/{id}/disabled", post(set_credential_disabled))
         .route("/credentials/{id}/priority", post(set_credential_priority))
         .route("/credentials/{id}/reset", post(reset_failure_count))
@@ -62,6 +64,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/cache-simulation",
             get(get_cache_simulation).put(set_cache_simulation),
+        )
+        .route(
+            "/config/freeze",
+            get(get_freeze_config).put(set_freeze_config),
         )
         .route("/stats", get(get_stats))
         .layer(middleware::from_fn_with_state(

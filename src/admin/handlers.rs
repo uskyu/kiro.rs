@@ -9,9 +9,9 @@ use axum::{
 use super::{
     middleware::AdminState,
     types::{
-        AddCredentialRequest, SetCacheSimulationRequest, SetDisabledRequest,
-        SetLoadBalancingModeRequest, SetModelSystemPromptsRequest, SetPriorityRequest,
-        SetSystemPromptRequest, SuccessResponse,
+        AddCredentialRequest, ExportCredentialsRequest, SetCacheSimulationRequest,
+        SetDisabledRequest, SetLoadBalancingModeRequest, SetModelSystemPromptsRequest,
+        SetPriorityRequest, SetSystemPromptRequest, SuccessResponse, UpdateCredentialRequest,
     },
 };
 
@@ -67,6 +67,19 @@ pub async fn reset_failure_count(
             id
         )))
         .into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// PUT /api/admin/credentials/:id
+/// 更新凭据配置
+pub async fn update_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<UpdateCredentialRequest>,
+) -> impl IntoResponse {
+    match state.service.update_credential(id, payload) {
+        Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 配置已更新", id))).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
 }
@@ -199,6 +212,16 @@ pub async fn set_cache_simulation(
     }
 }
 
+/// POST /api/admin/credentials/export
+/// 批量导出凭据原始信息（refresh_token、proxy 等）
+pub async fn export_credentials(
+    State(state): State<AdminState>,
+    Json(payload): Json<ExportCredentialsRequest>,
+) -> impl IntoResponse {
+    let credentials = state.service.export_credentials(&payload.ids);
+    Json(credentials)
+}
+
 /// GET /api/admin/stats
 /// 获取实时并发统计
 pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
@@ -207,4 +230,51 @@ pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
         "total_requests": state.concurrency.total_requests(),
     });
     Json(response)
+}
+
+/// GET /api/admin/config/freeze
+/// 获取冷冻配置
+pub async fn get_freeze_config(State(state): State<AdminState>) -> impl IntoResponse {
+    let config = state.freeze_config.read().clone();
+    Json(config)
+}
+
+/// PUT /api/admin/config/freeze
+/// 设置冷冻配置
+pub async fn set_freeze_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    // 解析并更新冷冻配置
+    let mut config = state.freeze_config.write();
+    if let Some(v) = payload.get("tooManyFailures") {
+        if let (Some(base), Some(max)) = (v.get("baseSecs").and_then(|x| x.as_u64()), v.get("maxSecs").and_then(|x| x.as_u64())) {
+            config["tooManyFailures"]["baseSecs"] = serde_json::json!(base);
+            config["tooManyFailures"]["maxSecs"] = serde_json::json!(max);
+        }
+    }
+    if let Some(v) = payload.get("tooManyRefreshFailures") {
+        if let (Some(base), Some(max)) = (v.get("baseSecs").and_then(|x| x.as_u64()), v.get("maxSecs").and_then(|x| x.as_u64())) {
+            config["tooManyRefreshFailures"]["baseSecs"] = serde_json::json!(base);
+            config["tooManyRefreshFailures"]["maxSecs"] = serde_json::json!(max);
+        }
+    }
+    if let Some(v) = payload.get("quotaExceeded") {
+        if let (Some(base), Some(max)) = (v.get("baseSecs").and_then(|x| x.as_u64()), v.get("maxSecs").and_then(|x| x.as_u64())) {
+            config["quotaExceeded"]["baseSecs"] = serde_json::json!(base);
+            config["quotaExceeded"]["maxSecs"] = serde_json::json!(max);
+        }
+    }
+    if let Some(v) = payload.get("invalidRefreshToken") {
+        if let (Some(base), Some(max)) = (v.get("baseSecs").and_then(|x| x.as_u64()), v.get("maxSecs").and_then(|x| x.as_u64())) {
+            config["invalidRefreshToken"]["baseSecs"] = serde_json::json!(base);
+            config["invalidRefreshToken"]["maxSecs"] = serde_json::json!(max);
+        }
+    }
+    if let Some(v) = payload.get("maxWaitForThawSecs").and_then(|x| x.as_u64()) {
+        config["maxWaitForThawSecs"] = serde_json::json!(v);
+    }
+    let result = config.clone();
+    drop(config);
+    Json(result)
 }
