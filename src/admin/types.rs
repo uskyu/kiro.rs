@@ -62,6 +62,12 @@ pub struct CredentialStatusItem {
     pub disabled_reason: Option<String>,
     /// 端点名称（决定该凭据走哪套 Kiro API，已回退到默认端点）
     pub endpoint: String,
+    /// 冷冻剩余秒数（0 = 未冷冻或已解冻）
+    #[serde(default)]
+    pub freeze_remaining_secs: u64,
+    /// 连续冷冻次数（用于前端展示指数退避进度）
+    #[serde(default)]
+    pub freeze_count: u32,
 }
 
 // ============ 操作请求 ============

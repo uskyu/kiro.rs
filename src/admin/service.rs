@@ -106,6 +106,8 @@ impl AdminService {
                 refresh_failure_count: entry.refresh_failure_count,
                 disabled_reason: entry.disabled_reason,
                 endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
+                freeze_remaining_secs: entry.freeze_remaining_secs,
+                freeze_count: entry.freeze_count,
             })
             .collect();
 
@@ -446,6 +448,16 @@ impl AdminService {
             .force_refresh_token_for(id)
             .await
             .map_err(|e| self.classify_balance_error(e, id))
+    }
+
+    /// 读取冷冻策略（以 token_manager 内的实际值为准）
+    pub fn get_freeze_policy(&self) -> crate::kiro::token_manager::FreezePolicy {
+        self.token_manager.get_freeze_policy()
+    }
+
+    /// 更新冷冻策略，立即生效
+    pub fn set_freeze_policy(&self, policy: crate::kiro::token_manager::FreezePolicy) {
+        self.token_manager.set_freeze_policy(policy);
     }
 
     /// 获取缓存模拟配置

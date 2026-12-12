@@ -550,6 +550,8 @@ pub struct MultiTokenManager {
     /// 抽成字段便于测试把预算设为 0，直接验证「全力凭据冷冻时快速失败」的行为，
     /// 而不必在测试里真的等待 30 秒。
     thaw_wait_budget: StdDuration,
+    /// 冷冻策略（Admin 可动态修改，决定各原因的基础/最大冷冻时长）
+    freeze_policy: Mutex<FreezePolicy>,
 }
 
 /// 每个凭据最大 API 调用失败次数
@@ -579,40 +581,77 @@ const MAX_WAIT_FOR_THAW_SECS: u64 = 30;
 /// 这里用总预算封顶，耗尽后立即返回错误，让调用方快速失败并触发上游重试。
 const MAX_TOTAL_THAW_WAIT_SECS: u64 = 30;
 
-/// 根据禁用原因获取基础冷冻时长
-fn base_freeze_duration(reason: &DisabledReason) -> Option<StdDuration> {
-    match reason {
-        DisabledReason::TooManyFailures => {
-            Some(StdDuration::from_secs(FREEZE_BASE_SECS_TOO_MANY_FAILURES))
+/// 单个禁用原因的基础/最大冷冻时长（秒）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezeWindow {
+    pub base_secs: u64,
+    pub max_secs: u64,
+}
+
+/// 冷冻策略（可由 Admin 动态修改）
+///
+/// 与 Admin API `GET/PUT /api/admin/config/freeze` 的 JSON 结构一致，
+/// 改这里即可让界面上的冷冻参数真正作用于 `MultiTokenManager`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezePolicy {
+    pub too_many_failures: FreezeWindow,
+    pub too_many_refresh_failures: FreezeWindow,
+    pub quota_exceeded: FreezeWindow,
+    pub invalid_refresh_token: FreezeWindow,
+    /// 单次等待解冻的最长时长（秒）
+    pub max_wait_for_thaw_secs: u64,
+}
+
+impl Default for FreezePolicy {
+    fn default() -> Self {
+        Self {
+            too_many_failures: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_TOO_MANY_FAILURES,
+                max_secs: FREEZE_MAX_SECS_TOO_MANY_FAILURES,
+            },
+            too_many_refresh_failures: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES,
+                max_secs: FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES,
+            },
+            quota_exceeded: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_QUOTA_EXCEEDED,
+                max_secs: FREEZE_MAX_SECS_QUOTA_EXCEEDED,
+            },
+            invalid_refresh_token: FreezeWindow {
+                base_secs: FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN,
+                max_secs: FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN,
+            },
+            max_wait_for_thaw_secs: MAX_WAIT_FOR_THAW_SECS,
         }
-        DisabledReason::TooManyRefreshFailures => Some(StdDuration::from_secs(
-            FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES,
-        )),
-        DisabledReason::QuotaExceeded => {
-            Some(StdDuration::from_secs(FREEZE_BASE_SECS_QUOTA_EXCEEDED))
-        }
-        DisabledReason::InvalidRefreshToken => Some(StdDuration::from_secs(
-            FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN,
-        )),
-        // Manual 和 InvalidConfig 不自动解冻
-        DisabledReason::Manual | DisabledReason::InvalidConfig => None,
     }
 }
 
-/// 根据禁用原因获取最大冷冻时长
-fn max_freeze_duration(reason: &DisabledReason) -> StdDuration {
-    match reason {
-        DisabledReason::TooManyFailures => {
-            StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_FAILURES)
+impl FreezePolicy {
+    /// 取某个禁用原因的冷冻窗口；`None` 表示不自动解冻
+    fn window(&self, reason: &DisabledReason) -> Option<FreezeWindow> {
+        match reason {
+            DisabledReason::TooManyFailures => Some(self.too_many_failures),
+            DisabledReason::TooManyRefreshFailures => Some(self.too_many_refresh_failures),
+            DisabledReason::QuotaExceeded => Some(self.quota_exceeded),
+            DisabledReason::InvalidRefreshToken => Some(self.invalid_refresh_token),
+            // Manual 和 InvalidConfig 不自动解冻
+            DisabledReason::Manual | DisabledReason::InvalidConfig => None,
         }
-        DisabledReason::TooManyRefreshFailures => {
-            StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES)
-        }
-        DisabledReason::QuotaExceeded => StdDuration::from_secs(FREEZE_MAX_SECS_QUOTA_EXCEEDED),
-        DisabledReason::InvalidRefreshToken => {
-            StdDuration::from_secs(FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN)
-        }
-        _ => StdDuration::from_secs(300),
+    }
+
+    /// 基础冷冻时长
+    fn base(&self, reason: &DisabledReason) -> Option<StdDuration> {
+        self.window(reason)
+            .map(|w| StdDuration::from_secs(w.base_secs))
+    }
+
+    /// 最大冷冻时长
+    fn max(&self, reason: &DisabledReason) -> StdDuration {
+        self.window(reason)
+            .map(|w| StdDuration::from_secs(w.max_secs))
+            .unwrap_or_else(|| StdDuration::from_secs(300))
     }
 }
 
@@ -742,6 +781,7 @@ impl MultiTokenManager {
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
             thaw_wait_budget: StdDuration::from_secs(MAX_TOTAL_THAW_WAIT_SECS),
+            freeze_policy: Mutex::new(FreezePolicy::default()),
         };
 
         // 如果有新分配的 ID 或新生成的 machineId，立即持久化到配置文件
@@ -897,8 +937,10 @@ impl MultiTokenManager {
                                 }
 
                                 // 所有凭据都在冷冻中，等待最近一个解冻
+                                let single_wait_cap =
+                                    self.freeze_policy.lock().max_wait_for_thaw_secs;
                                 let wait = wait_duration
-                                    .min(StdDuration::from_secs(MAX_WAIT_FOR_THAW_SECS))
+                                    .min(StdDuration::from_secs(single_wait_cap))
                                     .min(remaining_budget);
                                 tracing::info!(
                                     "所有凭据均在冷冻中，等待 {}s 后重试（剩余预算 {}s）",
@@ -996,7 +1038,7 @@ impl MultiTokenManager {
             };
 
             // Manual 和 InvalidConfig 不自动解冻
-            if base_freeze_duration(&reason).is_none() {
+            if self.freeze_policy.lock().window(&reason).is_none() {
                 continue;
             }
 
@@ -1385,8 +1427,9 @@ impl MultiTokenManager {
                 entry.disabled = true;
                 entry.disabled_reason = Some(reason);
                 // 设置冷冻参数
-                let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(30));
-                let max = max_freeze_duration(&reason);
+                let policy = *self.freeze_policy.lock();
+                let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(30));
+                let max = policy.max(&reason);
                 let duration = base
                     .saturating_mul(2u32.saturating_pow(entry.freeze_count))
                     .min(max);
@@ -1450,8 +1493,9 @@ impl MultiTokenManager {
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
             // 设置冷冻参数
-            let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(300));
-            let max = max_freeze_duration(&reason);
+            let policy = *self.freeze_policy.lock();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(300));
+            let max = policy.max(&reason);
             let duration = base
                 .saturating_mul(2u32.saturating_pow(entry.freeze_count))
                 .min(max);
@@ -1525,8 +1569,9 @@ impl MultiTokenManager {
             entry.disabled = true;
             entry.disabled_reason = Some(reason);
             // 设置冷冻参数
-            let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(60));
-            let max = max_freeze_duration(&reason);
+            let policy = *self.freeze_policy.lock();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(60));
+            let max = policy.max(&reason);
             let duration = base
                 .saturating_mul(2u32.saturating_pow(entry.freeze_count))
                 .min(max);
@@ -1586,8 +1631,9 @@ impl MultiTokenManager {
             entry.disabled = true;
             entry.disabled_reason = Some(reason);
             // 设置冷冻参数
-            let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(120));
-            let max = max_freeze_duration(&reason);
+            let policy = *self.freeze_policy.lock();
+            let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(120));
+            let max = policy.max(&reason);
             let duration = base
                 .saturating_mul(2u32.saturating_pow(entry.freeze_count))
                 .min(max);
@@ -2231,6 +2277,19 @@ impl MultiTokenManager {
     /// 获取负载均衡模式（Admin API）
     pub fn get_load_balancing_mode(&self) -> String {
         self.load_balancing_mode.lock().clone()
+    }
+
+    /// 读取当前冷冻策略（Admin API）
+    pub fn get_freeze_policy(&self) -> FreezePolicy {
+        self.freeze_policy.lock().clone()
+    }
+
+    /// 更新冷冻策略（Admin API）
+    ///
+    /// 立即影响后续的禁用判定与自动解冻，无需重启。
+    pub fn set_freeze_policy(&self, policy: FreezePolicy) {
+        let mut guard = self.freeze_policy.lock();
+        *guard = policy;
     }
 
     fn persist_load_balancing_mode(&self, mode: &str) -> anyhow::Result<()> {

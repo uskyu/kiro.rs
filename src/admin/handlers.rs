@@ -235,8 +235,9 @@ pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
 /// GET /api/admin/config/freeze
 /// 获取冷冻配置
 pub async fn get_freeze_config(State(state): State<AdminState>) -> impl IntoResponse {
-    let config = state.freeze_config.read().clone();
-    Json(config)
+    // 以 token_manager 内的实际策略为准，避免界面显示与实际行为不一致
+    let policy = state.service.get_freeze_policy();
+    Json(serde_json::to_value(policy).unwrap_or_else(|_| serde_json::json!({})))
 }
 
 /// PUT /api/admin/config/freeze
@@ -288,5 +289,13 @@ pub async fn set_freeze_config(
     }
     let result = config.clone();
     drop(config);
+
+    // 同步到 token_manager，使冷冻参数立即生效
+    if let Ok(policy) =
+        serde_json::from_value::<crate::kiro::token_manager::FreezePolicy>(result.clone())
+    {
+        state.service.set_freeze_policy(policy);
+    }
+
     Json(result)
 }
