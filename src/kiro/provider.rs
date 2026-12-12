@@ -17,6 +17,14 @@ use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
 use crate::kiro::token_manager::MultiTokenManager;
 use crate::model::config::TlsBackend;
+
+/// 上游 Kiro API 请求的总超时（秒）
+///
+/// reqwest 的 `Client::timeout` 是**整个请求的生命周期上限**，不是空闲超时。
+/// 流式响应的总时长可能很长（深度思考 + 长文输出），设得太小会在输出中途
+/// 直接掐断连接，表现为「输出一半突然断流」。这里放宽到 30 分钟。
+const UPSTREAM_TIMEOUT_SECS: u64 = 1800;
+
 use parking_lot::Mutex;
 
 /// 每个凭据的最大重试次数
@@ -66,8 +74,8 @@ impl KiroProvider {
         );
         let tls_backend = token_manager.config().tls_backend;
         // 预热：构建全局代理对应的 Client
-        let initial_client =
-            build_client(proxy.as_ref(), 720, tls_backend).expect("创建 HTTP 客户端失败");
+        let initial_client = build_client(proxy.as_ref(), UPSTREAM_TIMEOUT_SECS, tls_backend)
+            .expect("创建 HTTP 客户端失败");
         let mut cache = HashMap::new();
         cache.insert(proxy.clone(), initial_client);
 
@@ -88,7 +96,7 @@ impl KiroProvider {
         if let Some(client) = cache.get(&effective) {
             return Ok(client.clone());
         }
-        let client = build_client(effective.as_ref(), 720, self.tls_backend)?;
+        let client = build_client(effective.as_ref(), UPSTREAM_TIMEOUT_SECS, self.tls_backend)?;
         cache.insert(effective, client.clone());
         Ok(client)
     }

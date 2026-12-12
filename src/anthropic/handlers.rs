@@ -728,9 +728,19 @@ fn create_sse_stream(
                             for result in decoder.decode_iter() {
                                 match result {
                                     Ok(frame) => {
-                                        if let Ok(event) = Event::from_frame(frame) {
-                                            let sse_events = ctx.process_kiro_event(&event);
-                                            events.extend(sse_events);
+                                        match Event::from_frame(frame) {
+                                            Ok(event) => {
+                                                let sse_events = ctx.process_kiro_event(&event);
+                                                events.extend(sse_events);
+                                            }
+                                            // 解析失败不能静默：上游新增事件类型或格式变化时，
+                                            // 内容会凭空消失，表现为输出中断
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "事件解析失败，已跳过（可能导致内容缺失）: {}",
+                                                    e
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => {
