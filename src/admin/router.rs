@@ -43,7 +43,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(get_all_credentials).post(add_credential),
         )
         .route("/credentials/export", post(export_credentials))
-        .route("/credentials/{id}", delete(delete_credential).put(update_credential))
+        .route(
+            "/credentials/{id}",
+            delete(delete_credential).put(update_credential),
+        )
         .route("/credentials/{id}/disabled", post(set_credential_disabled))
         .route("/credentials/{id}/priority", post(set_credential_priority))
         .route("/credentials/{id}/reset", post(reset_failure_count))

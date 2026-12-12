@@ -352,10 +352,7 @@ pub(crate) async fn get_usage_limits(
         "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
         os_name, node_version, kiro_version, machine_id
     );
-    let amz_user_agent = format!(
-        "aws-sdk-js/1.0.0 KiroIDE-{}-{}",
-        kiro_version, machine_id
-    );
+    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
@@ -573,10 +570,18 @@ const MAX_WAIT_FOR_THAW_SECS: u64 = 30;
 /// 根据禁用原因获取基础冷冻时长
 fn base_freeze_duration(reason: &DisabledReason) -> Option<StdDuration> {
     match reason {
-        DisabledReason::TooManyFailures => Some(StdDuration::from_secs(FREEZE_BASE_SECS_TOO_MANY_FAILURES)),
-        DisabledReason::TooManyRefreshFailures => Some(StdDuration::from_secs(FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES)),
-        DisabledReason::QuotaExceeded => Some(StdDuration::from_secs(FREEZE_BASE_SECS_QUOTA_EXCEEDED)),
-        DisabledReason::InvalidRefreshToken => Some(StdDuration::from_secs(FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN)),
+        DisabledReason::TooManyFailures => {
+            Some(StdDuration::from_secs(FREEZE_BASE_SECS_TOO_MANY_FAILURES))
+        }
+        DisabledReason::TooManyRefreshFailures => Some(StdDuration::from_secs(
+            FREEZE_BASE_SECS_TOO_MANY_REFRESH_FAILURES,
+        )),
+        DisabledReason::QuotaExceeded => {
+            Some(StdDuration::from_secs(FREEZE_BASE_SECS_QUOTA_EXCEEDED))
+        }
+        DisabledReason::InvalidRefreshToken => Some(StdDuration::from_secs(
+            FREEZE_BASE_SECS_INVALID_REFRESH_TOKEN,
+        )),
         // Manual 和 InvalidConfig 不自动解冻
         DisabledReason::Manual | DisabledReason::InvalidConfig => None,
     }
@@ -585,10 +590,16 @@ fn base_freeze_duration(reason: &DisabledReason) -> Option<StdDuration> {
 /// 根据禁用原因获取最大冷冻时长
 fn max_freeze_duration(reason: &DisabledReason) -> StdDuration {
     match reason {
-        DisabledReason::TooManyFailures => StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_FAILURES),
-        DisabledReason::TooManyRefreshFailures => StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES),
+        DisabledReason::TooManyFailures => {
+            StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_FAILURES)
+        }
+        DisabledReason::TooManyRefreshFailures => {
+            StdDuration::from_secs(FREEZE_MAX_SECS_TOO_MANY_REFRESH_FAILURES)
+        }
         DisabledReason::QuotaExceeded => StdDuration::from_secs(FREEZE_MAX_SECS_QUOTA_EXCEEDED),
-        DisabledReason::InvalidRefreshToken => StdDuration::from_secs(FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN),
+        DisabledReason::InvalidRefreshToken => {
+            StdDuration::from_secs(FREEZE_MAX_SECS_INVALID_REFRESH_TOKEN)
+        }
         _ => StdDuration::from_secs(300),
     }
 }
@@ -861,7 +872,8 @@ impl MultiTokenManager {
                             }
                             ThawResult::WaitNeeded(wait_duration) => {
                                 // 所有凭据都在冷冻中，等待最近一个解冻
-                                let wait = wait_duration.min(StdDuration::from_secs(MAX_WAIT_FOR_THAW_SECS));
+                                let wait = wait_duration
+                                    .min(StdDuration::from_secs(MAX_WAIT_FOR_THAW_SECS));
                                 tracing::info!(
                                     "所有凭据均在冷冻中，等待 {}s 后重试",
                                     wait.as_secs()
@@ -874,7 +886,11 @@ impl MultiTokenManager {
                                 // 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
                                 let entries = self.entries.lock();
                                 let available = entries.iter().filter(|e| !e.disabled).count();
-                                anyhow::bail!("所有凭据均已禁用且不可自动恢复（{}/{}）", available, total);
+                                anyhow::bail!(
+                                    "所有凭据均已禁用且不可自动恢复（{}/{}）",
+                                    available,
+                                    total
+                                );
                             }
                         }
                     }
@@ -901,14 +917,13 @@ impl MultiTokenManager {
                 }
                 Err(e) => {
                     // refreshToken 永久失效 → 立即禁用，不累计重试
-                    let has_available =
-                        if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
-                            tracing::warn!("凭据 #{} refreshToken 永久失效: {}", id, e);
-                            self.report_refresh_token_invalid(id)
-                        } else {
-                            tracing::warn!("凭据 #{} Token 刷新失败: {}", id, e);
-                            self.report_refresh_failure(id)
-                        };
+                    let has_available = if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+                        tracing::warn!("凭据 #{} refreshToken 永久失效: {}", id, e);
+                        self.report_refresh_token_invalid(id)
+                    } else {
+                        tracing::warn!("凭据 #{} Token 刷新失败: {}", id, e);
+                        self.report_refresh_failure(id)
+                    };
                     attempt_count += 1;
                     if !has_available {
                         // 所有凭据都禁用了，但不直接 bail，让循环顶部的解冻逻辑处理
@@ -992,7 +1007,10 @@ impl MultiTokenManager {
                 entry.failure_count = 0;
                 entry.refresh_failure_count = 0;
                 thawed_any = true;
-                tracing::warn!("凭据 #{} 处于异常禁用状态（无冷冻时间），强制解冻", entry.id);
+                tracing::warn!(
+                    "凭据 #{} 处于异常禁用状态（无冷冻时间），强制解冻",
+                    entry.id
+                );
             }
         }
 
@@ -1341,13 +1359,18 @@ impl MultiTokenManager {
                 // 设置冷冻参数
                 let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(30));
                 let max = max_freeze_duration(&reason);
-                let duration = base.saturating_mul(2u32.saturating_pow(entry.freeze_count)).min(max);
+                let duration = base
+                    .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                    .min(max);
                 entry.frozen_at = Some(Instant::now());
                 entry.freeze_duration = duration;
                 entry.freeze_count += 1;
                 tracing::error!(
                     "凭据 #{} 已连续失败 {} 次，已被冷冻 {}s（第 {} 次冷冻）",
-                    id, failure_count, duration.as_secs(), entry.freeze_count
+                    id,
+                    failure_count,
+                    duration.as_secs(),
+                    entry.freeze_count
                 );
 
                 // 切换到优先级最高的可用凭据
@@ -1401,14 +1424,18 @@ impl MultiTokenManager {
             // 设置冷冻参数
             let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(300));
             let max = max_freeze_duration(&reason);
-            let duration = base.saturating_mul(2u32.saturating_pow(entry.freeze_count)).min(max);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
             entry.frozen_at = Some(Instant::now());
             entry.freeze_duration = duration;
             entry.freeze_count += 1;
 
             tracing::error!(
                 "凭据 #{} 额度已用尽，已被冷冻 {}s（第 {} 次冷冻）",
-                id, duration.as_secs(), entry.freeze_count
+                id,
+                duration.as_secs(),
+                entry.freeze_count
             );
 
             // 切换到优先级最高的可用凭据
@@ -1472,14 +1499,19 @@ impl MultiTokenManager {
             // 设置冷冻参数
             let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(60));
             let max = max_freeze_duration(&reason);
-            let duration = base.saturating_mul(2u32.saturating_pow(entry.freeze_count)).min(max);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
             entry.frozen_at = Some(Instant::now());
             entry.freeze_duration = duration;
             entry.freeze_count += 1;
 
             tracing::error!(
                 "凭据 #{} Token 已连续刷新失败 {} 次，已被冷冻 {}s（第 {} 次冷冻）",
-                id, refresh_failure_count, duration.as_secs(), entry.freeze_count
+                id,
+                refresh_failure_count,
+                duration.as_secs(),
+                entry.freeze_count
             );
 
             if let Some(next) = entries
@@ -1528,14 +1560,18 @@ impl MultiTokenManager {
             // 设置冷冻参数
             let base = base_freeze_duration(&reason).unwrap_or(StdDuration::from_secs(120));
             let max = max_freeze_duration(&reason);
-            let duration = base.saturating_mul(2u32.saturating_pow(entry.freeze_count)).min(max);
+            let duration = base
+                .saturating_mul(2u32.saturating_pow(entry.freeze_count))
+                .min(max);
             entry.frozen_at = Some(Instant::now());
             entry.freeze_duration = duration;
             entry.freeze_count += 1;
 
             tracing::error!(
                 "凭据 #{} refreshToken 已失效，已被冷冻 {}s（第 {} 次冷冻）",
-                id, duration.as_secs(), entry.freeze_count
+                id,
+                duration.as_secs(),
+                entry.freeze_count
             );
 
             if let Some(next) = entries
@@ -1607,7 +1643,8 @@ impl MultiTokenManager {
                         Some("api_key".to_string())
                     } else {
                         e.credentials.auth_method.as_deref().map(|m| {
-                            if m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("iam") {
+                            if m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("iam")
+                            {
                                 "idc".to_string()
                             } else {
                                 m.to_string()
@@ -1641,16 +1678,20 @@ impl MultiTokenManager {
                     has_proxy: e.credentials.proxy_url.is_some(),
                     proxy_url: e.credentials.proxy_url.clone(),
                     refresh_failure_count: e.refresh_failure_count,
-                    disabled_reason: e.disabled_reason.map(|r| match r {
-                        DisabledReason::Manual => "Manual",
-                        DisabledReason::TooManyFailures => "TooManyFailures",
-                        DisabledReason::TooManyRefreshFailures => "TooManyRefreshFailures",
-                        DisabledReason::QuotaExceeded => "QuotaExceeded",
-                        DisabledReason::InvalidRefreshToken => "InvalidRefreshToken",
-                        DisabledReason::InvalidConfig => "InvalidConfig",
-                    }.to_string()),
+                    disabled_reason: e.disabled_reason.map(|r| {
+                        match r {
+                            DisabledReason::Manual => "Manual",
+                            DisabledReason::TooManyFailures => "TooManyFailures",
+                            DisabledReason::TooManyRefreshFailures => "TooManyRefreshFailures",
+                            DisabledReason::QuotaExceeded => "QuotaExceeded",
+                            DisabledReason::InvalidRefreshToken => "InvalidRefreshToken",
+                            DisabledReason::InvalidConfig => "InvalidConfig",
+                        }
+                        .to_string()
+                    }),
                     endpoint: e.credentials.endpoint.clone(),
-                    freeze_remaining_secs: e.frozen_at
+                    freeze_remaining_secs: e
+                        .frozen_at
                         .map(|frozen_at| {
                             let elapsed = Instant::now().duration_since(frozen_at);
                             if elapsed >= e.freeze_duration {
@@ -1727,10 +1768,7 @@ impl MultiTokenManager {
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
             if entry.disabled_reason == Some(DisabledReason::InvalidConfig) {
-                anyhow::bail!(
-                    "凭据 #{} 因配置无效被禁用，请修正配置后重启服务",
-                    id
-                );
+                anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
             }
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
@@ -1819,7 +1857,8 @@ impl MultiTokenManager {
         };
 
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        let usage_limits = get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref()).await?;
+        let usage_limits =
+            get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref()).await?;
 
         // 更新订阅等级到凭据（仅在发生变化时持久化）
         if let Some(subscription_title) = usage_limits.subscription_title() {
@@ -1828,8 +1867,7 @@ impl MultiTokenManager {
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                     let old_title = entry.credentials.subscription_title.clone();
                     if old_title.as_deref() != Some(subscription_title) {
-                        entry.credentials.subscription_title =
-                            Some(subscription_title.to_string());
+                        entry.credentials.subscription_title = Some(subscription_title.to_string());
                         tracing::info!(
                             "凭据 #{} 订阅等级已更新: {:?} -> {}",
                             id,
@@ -2113,15 +2151,12 @@ impl MultiTokenManager {
         let entries = self.entries.lock();
         ids.iter()
             .filter_map(|id| {
-                entries
-                    .iter()
-                    .find(|e| e.id == *id)
-                    .map(|e| {
-                        let mut cred = e.credentials.clone();
-                        // 确保 id 字段被设置
-                        cred.id = Some(e.id);
-                        cred
-                    })
+                entries.iter().find(|e| e.id == *id).map(|e| {
+                    let mut cred = e.credentials.clone();
+                    // 确保 id 字段被设置
+                    cred.id = Some(e.id);
+                    cred
+                })
             })
             .collect()
     }
@@ -2145,8 +2180,7 @@ impl MultiTokenManager {
 
         // 无条件调用 refresh_token
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        let new_creds =
-            refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
+        let new_creds = refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
 
         // 更新 entries 中对应凭据
         {
@@ -2365,11 +2399,13 @@ mod tests {
 
         let result = manager.add_credential(duplicate).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("kiroApiKey 重复"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("kiroApiKey 重复")
+        );
     }
 
     #[tokio::test]
@@ -2383,11 +2419,13 @@ mod tests {
 
         let result = manager.add_credential(cred).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("kiroApiKey 为空"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("kiroApiKey 为空")
+        );
     }
 
     #[tokio::test]
@@ -2401,11 +2439,13 @@ mod tests {
 
         let result = manager.add_credential(cred).await;
         assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("缺少 kiroApiKey"));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("缺少 kiroApiKey")
+        );
     }
 
     #[tokio::test]
@@ -2570,21 +2610,14 @@ mod tests {
 
     #[test]
     fn test_set_load_balancing_mode_persists_to_config_file() {
-        let config_path = std::env::temp_dir().join(format!(
-            "kiro-load-balancing-{}.json",
-            uuid::Uuid::new_v4()
-        ));
+        let config_path =
+            std::env::temp_dir().join(format!("kiro-load-balancing-{}.json", uuid::Uuid::new_v4()));
         std::fs::write(&config_path, r#"{"loadBalancingMode":"priority"}"#).unwrap();
 
         let config = Config::load(&config_path).unwrap();
-        let manager = MultiTokenManager::new(
-            config,
-            vec![KiroCredentials::default()],
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![KiroCredentials::default()], None, None, false)
+                .unwrap();
 
         manager
             .set_load_balancing_mode("balanced".to_string())
@@ -2638,7 +2671,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multi_token_manager_acquire_context_balanced_retries_until_bad_credential_disabled() {
+    async fn test_multi_token_manager_acquire_context_balanced_retries_until_bad_credential_disabled()
+     {
         let mut config = Config::default();
         config.load_balancing_mode = "balanced".to_string();
 
@@ -2699,7 +2733,12 @@ mod tests {
         }
         assert_eq!(manager.available_count(), 0);
 
-        let err = manager.acquire_context(None).await.err().unwrap().to_string();
+        let err = manager
+            .acquire_context(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             err.contains("所有凭据均已禁用"),
             "错误应提示所有凭据禁用，实际: {}",
@@ -2739,7 +2778,12 @@ mod tests {
         manager.report_quota_exhausted(2);
         assert_eq!(manager.available_count(), 0);
 
-        let err = manager.acquire_context(None).await.err().unwrap().to_string();
+        let err = manager
+            .acquire_context(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(
             err.contains("所有凭据均已禁用"),
             "错误应提示所有凭据禁用，实际: {}",

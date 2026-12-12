@@ -30,7 +30,11 @@ pub struct AdminState {
 }
 
 impl AdminState {
-    pub fn new(admin_api_key: impl Into<String>, service: AdminService, concurrency: ConcurrencyCounter) -> Self {
+    pub fn new(
+        admin_api_key: impl Into<String>,
+        service: AdminService,
+        concurrency: ConcurrencyCounter,
+    ) -> Self {
         let default_freeze_config = serde_json::json!({
             "tooManyFailures": { "baseSecs": 30, "maxSecs": 300 },
             "tooManyRefreshFailures": { "baseSecs": 60, "maxSecs": 600 },

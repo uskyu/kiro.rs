@@ -293,7 +293,11 @@ impl AdminService {
     }
 
     /// 更新凭据配置
-    pub fn update_credential(&self, id: u64, req: super::types::UpdateCredentialRequest) -> Result<(), AdminServiceError> {
+    pub fn update_credential(
+        &self,
+        id: u64,
+        req: super::types::UpdateCredentialRequest,
+    ) -> Result<(), AdminServiceError> {
         self.token_manager
             .update_credential(
                 id,
@@ -357,7 +361,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -394,7 +400,11 @@ impl AdminService {
         req: SetModelSystemPromptsRequest,
     ) -> Result<ModelSystemPromptsResponse, AdminServiceError> {
         let prompts = req.model_system_prompts;
-        let position = if req.system_prompt_position == "append" { "append".to_string() } else { "prepend".to_string() };
+        let position = if req.system_prompt_position == "append" {
+            "append".to_string()
+        } else {
+            "prepend".to_string()
+        };
 
         // 持久化到配置文件
         let config_path = self
@@ -402,7 +412,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -504,8 +516,10 @@ impl AdminService {
             }
         }
         if req.random_multiplier {
-            if req.input_multiplier_min < 0.01 || req.input_multiplier_min > 1.0
-                || req.input_multiplier_max < 0.01 || req.input_multiplier_max > 1.0
+            if req.input_multiplier_min < 0.01
+                || req.input_multiplier_min > 1.0
+                || req.input_multiplier_max < 0.01
+                || req.input_multiplier_max > 1.0
             {
                 return Err(AdminServiceError::InvalidCredential(
                     "随机倍率区间必须在 0.01 到 1.0 之间".to_string(),
@@ -516,8 +530,10 @@ impl AdminService {
                     "input 随机倍率下限不能大于上限".to_string(),
                 ));
             }
-            if req.output_multiplier_min < 0.01 || req.output_multiplier_min > 1.0
-                || req.output_multiplier_max < 0.01 || req.output_multiplier_max > 1.0
+            if req.output_multiplier_min < 0.01
+                || req.output_multiplier_min > 1.0
+                || req.output_multiplier_max < 0.01
+                || req.output_multiplier_max > 1.0
             {
                 return Err(AdminServiceError::InvalidCredential(
                     "随机倍率区间必须在 0.01 到 1.0 之间".to_string(),
@@ -556,7 +572,9 @@ impl AdminService {
             .config()
             .config_path()
             .map(|path| path.to_path_buf())
-            .ok_or_else(|| AdminServiceError::InternalError("config path is unknown".to_string()))?;
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
 
         let mut config = Config::load(&config_path)
             .with_context(|| format!("failed to reload config: {}", config_path.display()))
@@ -737,7 +755,8 @@ impl AdminService {
         let msg = e.to_string();
         if msg.contains("不存在") {
             AdminServiceError::NotFound { id }
-        } else if msg.contains("只能删除已禁用的凭据") || msg.contains("请先禁用凭据") {
+        } else if msg.contains("只能删除已禁用的凭据") || msg.contains("请先禁用凭据")
+        {
             AdminServiceError::InvalidCredential(msg)
         } else {
             AdminServiceError::InternalError(msg)

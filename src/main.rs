@@ -11,13 +11,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use clap::Parser;
-use parking_lot::RwLock;
 use kiro::endpoint::{IdeEndpoint, KiroEndpoint};
 use kiro::model::credentials::{CredentialsConfig, KiroCredentials};
 use kiro::provider::KiroProvider;
 use kiro::token_manager::MultiTokenManager;
 use model::arg::Args;
 use model::config::Config;
+use parking_lot::RwLock;
 
 #[tokio::main]
 async fn main() {
@@ -112,10 +112,7 @@ async fn main() {
 
     // 校验所有凭据声明的端点都已注册
     for cred in &credentials_list {
-        let name = cred
-            .endpoint
-            .as_deref()
-            .unwrap_or(&config.default_endpoint);
+        let name = cred.endpoint.as_deref().unwrap_or(&config.default_endpoint);
         if !endpoints.contains_key(name) {
             tracing::error!(
                 "凭据 id={:?} 指定了未知端点 \"{}\"（已注册: {:?}）",
@@ -192,15 +189,14 @@ async fn main() {
             tracing::warn!("admin_api_key 配置为空，Admin API 未启用");
             anthropic_app
         } else {
-            let admin_service =
-                admin::AdminService::new(
-                    token_manager.clone(),
-                    endpoint_names.clone(),
-                    default_system_prompt.clone(),
-                    system_prompt_position.clone(),
-                    model_system_prompts.clone(),
-                    cache_simulation.clone(),
-                );
+            let admin_service = admin::AdminService::new(
+                token_manager.clone(),
+                endpoint_names.clone(),
+                default_system_prompt.clone(),
+                system_prompt_position.clone(),
+                model_system_prompts.clone(),
+                cache_simulation.clone(),
+            );
             let admin_state = admin::AdminState::new(admin_key, admin_service, concurrency.clone());
             let admin_app = admin::create_admin_router(admin_state);
 
