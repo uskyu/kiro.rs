@@ -1011,6 +1011,9 @@ impl MultiTokenManager {
     /// - WaitNeeded(duration): 所有凭据都在冷冻中，返回最短剩余等待时间
     /// - NoneRecoverable: 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
     fn try_thaw_frozen_credentials(&self, model: Option<&str>) -> ThawResult {
+        // 先取策略快照再锁 entries：避免持 entries 锁期间再获取 freeze_policy，
+        // 与 set_freeze_policy 形成反向锁序。
+        let policy = self.freeze_policy.lock().clone();
         let mut entries = self.entries.lock();
         let now = Instant::now();
         let mut thawed_any = false;
@@ -1038,7 +1041,7 @@ impl MultiTokenManager {
             };
 
             // Manual 和 InvalidConfig 不自动解冻
-            if self.freeze_policy.lock().window(&reason).is_none() {
+            if policy.window(&reason).is_none() {
                 continue;
             }
 
@@ -1427,7 +1430,7 @@ impl MultiTokenManager {
                 entry.disabled = true;
                 entry.disabled_reason = Some(reason);
                 // 设置冷冻参数
-                let policy = *self.freeze_policy.lock();
+                let policy = self.freeze_policy.lock().clone();
                 let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(30));
                 let max = policy.max(&reason);
                 let duration = base
@@ -1493,7 +1496,7 @@ impl MultiTokenManager {
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
             // 设置冷冻参数
-            let policy = *self.freeze_policy.lock();
+            let policy = self.freeze_policy.lock().clone();
             let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(300));
             let max = policy.max(&reason);
             let duration = base
@@ -1569,7 +1572,7 @@ impl MultiTokenManager {
             entry.disabled = true;
             entry.disabled_reason = Some(reason);
             // 设置冷冻参数
-            let policy = *self.freeze_policy.lock();
+            let policy = self.freeze_policy.lock().clone();
             let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(60));
             let max = policy.max(&reason);
             let duration = base
@@ -1631,7 +1634,7 @@ impl MultiTokenManager {
             entry.disabled = true;
             entry.disabled_reason = Some(reason);
             // 设置冷冻参数
-            let policy = *self.freeze_policy.lock();
+            let policy = self.freeze_policy.lock().clone();
             let base = policy.base(&reason).unwrap_or(StdDuration::from_secs(120));
             let max = policy.max(&reason);
             let duration = base
