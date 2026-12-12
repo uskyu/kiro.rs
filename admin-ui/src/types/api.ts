@@ -92,6 +92,14 @@ export interface CacheSimulationResponse {
   forceOutputTokens: number
   forceCacheReadTokens: number
   forceCacheCreationTokens: number
+  /** 绝对区间：input 下限 */
+  inputTokensRangeMin: number
+  /** 绝对区间：input 上限（<=0 表示未启用） */
+  inputTokensRangeMax: number
+  /** 绝对区间：output 下限 */
+  outputTokensRangeMin: number
+  /** 绝对区间：output 上限（<=0 表示未启用） */
+  outputTokensRangeMax: number
 }
 
 export interface SetCacheSimulationRequest {
@@ -112,6 +120,14 @@ export interface SetCacheSimulationRequest {
   forceOutputTokens: number
   forceCacheReadTokens: number
   forceCacheCreationTokens: number
+  /** 绝对区间：input 下限 */
+  inputTokensRangeMin: number
+  /** 绝对区间：input 上限（<=0 表示未启用） */
+  inputTokensRangeMax: number
+  /** 绝对区间：output 下限 */
+  outputTokensRangeMin: number
+  /** 绝对区间：output 上限（<=0 表示未启用） */
+  outputTokensRangeMax: number
 }
 
 // 模型级系统提示词映射

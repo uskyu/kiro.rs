@@ -101,6 +101,25 @@ pub struct CacheSimulationConfig {
     /// 强制覆盖：报告的 cache_creation_input_tokens 固定值（0=不覆盖）
     #[serde(default)]
     pub force_cache_creation_tokens: i32,
+
+    /// ===== 绝对数值区间（优先级最高）=====
+
+    /// Input 报告值下限（区间随机）。`input_tokens_range_max <= 0` 表示未启用本模式。
+    #[serde(default)]
+    pub input_tokens_range_min: i32,
+
+    /// Input 报告值上限。>0 时本请求的 input_tokens 在该区间内随机抽取，
+    /// 与真实输入 token 完全无关；同一响应内只抽一次，保证前后一致。
+    #[serde(default)]
+    pub input_tokens_range_max: i32,
+
+    /// Output 报告值下限（区间随机）。`output_tokens_range_max <= 0` 表示未启用本模式。
+    #[serde(default)]
+    pub output_tokens_range_min: i32,
+
+    /// Output 报告值上限。>0 时本请求的 output_tokens 在该区间内随机抽取。
+    #[serde(default)]
+    pub output_tokens_range_max: i32,
 }
 
 impl Default for CacheSimulationConfig {
@@ -123,7 +142,173 @@ impl Default for CacheSimulationConfig {
             force_output_tokens: 0,
             force_cache_read_tokens: 0,
             force_cache_creation_tokens: 0,
+            input_tokens_range_min: 0,
+            input_tokens_range_max: 0,
+            output_tokens_range_min: 0,
+            output_tokens_range_max: 0,
         }
+    }
+}
+
+/// 单次请求的计费采样结果
+///
+/// 随机性必须在**同一请求内保持一致**：`message_start` 与 `message_delta` 若各抽
+/// 一次随机数，会报出两个互相矛盾的 usage，下游按前者预扣、按后者结算就对不上账。
+///
+/// 这里保存的是「抽中的规则」（倍率 / 绝对区间值），而不是最终数字——
+/// 于是随机性只抽一次，但基数仍可用真实 token 重算，保证既一致又准确。
+#[derive(Debug, Clone)]
+pub struct UsageSample {
+    /// 抽中的 input 倍率（固定倍率模式下即该固定值）
+    input_ratio: f64,
+    /// 抽中的 output 倍率
+    output_ratio: f64,
+    /// 绝对区间抽样值（`Some` 表示区间模式命中，与真实 token 无关）
+    input_abs: Option<i32>,
+    /// 绝对区间抽样值
+    output_abs: Option<i32>,
+    /// 本次请求是否命中模拟（未命中则原样报告真实值）
+    pub simulated: bool,
+}
+
+impl UsageSample {
+    /// 依据给定真实 token 数生成 usage
+    ///
+    /// 区间模式直接用抽中的绝对值；倍率模式用真实 token × 抽中的倍率。
+    pub fn to_usage_json(&self, real_input: i32, real_output: i32) -> serde_json::Value {
+        if !self.simulated {
+            return serde_json::json!({
+                "input_tokens": real_input,
+                "output_tokens": real_output
+            });
+        }
+        let input_tokens = self
+            .input_abs
+            .unwrap_or_else(|| ((real_input as f64 * self.input_ratio).max(1.0)) as i32);
+        let output_tokens = self
+            .output_abs
+            .unwrap_or_else(|| ((real_output as f64 * self.output_ratio).max(1.0)) as i32);
+        serde_json::json!({
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens
+        })
+    }
+
+    /// 报告的 input_tokens（供缓存字段计算与调试）
+    fn reported_input(&self, real_input: i32) -> i32 {
+        if !self.simulated {
+            return real_input;
+        }
+        self.input_abs
+            .unwrap_or_else(|| ((real_input as f64 * self.input_ratio).max(1.0)) as i32)
+    }
+}
+
+impl CacheSimulationConfig {
+    /// 区间随机抽取：`[min, max]` 闭区间，`max <= 0` 表示未启用
+    ///
+    /// `min > max` 时下限优先并收敛为单点，避免出现负区间。
+    fn sample_range(min: i32, max: i32) -> Option<i32> {
+        if max <= 0 {
+            return None;
+        }
+        let lo = min.max(0);
+        let hi = max.max(lo);
+        let value = if lo == hi { lo } else { fastrand::i32(lo..=hi) };
+        // 报告值至少为 1，避免出现 0 token 的非法 usage
+        Some(value.max(1))
+    }
+
+    /// 采样本次请求的计费规则
+    ///
+    /// 优先级：**绝对数值区间 > 强制覆盖 > 随机倍率 > 固定倍率**
+    ///
+    /// 强制覆盖按「区间收敛为单点」处理，因此也走 `input_abs` / `output_abs`。
+    pub fn sample(&self) -> UsageSample {
+        if !self.enabled {
+            return UsageSample {
+                input_ratio: 1.0,
+                output_ratio: 1.0,
+                input_abs: None,
+                output_abs: None,
+                simulated: false,
+            };
+        }
+
+        // 概率触发：未命中则本次原样报告真实值
+        if self.cache_trigger_probability < 1.0 && fastrand::f64() > self.cache_trigger_probability
+        {
+            return UsageSample {
+                input_ratio: 1.0,
+                output_ratio: 1.0,
+                input_abs: None,
+                output_abs: None,
+                simulated: false,
+            };
+        }
+
+        // 绝对区间优先；强制覆盖等价于区间单点
+        let input_abs =
+            Self::sample_range(self.input_tokens_range_min, self.input_tokens_range_max).or_else(
+                || (self.force_input_tokens > 0).then_some(self.force_input_tokens.max(1)),
+            );
+
+        let output_abs =
+            Self::sample_range(self.output_tokens_range_min, self.output_tokens_range_max).or_else(
+                || (self.force_output_tokens > 0).then_some(self.force_output_tokens.max(1)),
+            );
+
+        UsageSample {
+            input_ratio: self.pick_multiplier(
+                self.input_multiplier_min,
+                self.input_multiplier_max,
+                self.input_tokens_multiplier,
+            ),
+            output_ratio: self.pick_multiplier(
+                self.output_multiplier_min,
+                self.output_multiplier_max,
+                self.output_tokens_multiplier,
+            ),
+            input_abs,
+            output_abs,
+            simulated: true,
+        }
+    }
+
+    /// 选取倍率：随机模式用区间，否则用固定值
+    fn pick_multiplier(&self, min: f64, max: f64, fixed: f64) -> f64 {
+        if self.random_multiplier {
+            if min >= max {
+                return min;
+            }
+            min + fastrand::f64() * (max - min)
+        } else {
+            fixed
+        }
+    }
+
+    /// 缓存字段是否参与模拟（低于阈值时不模拟缓存）
+    fn cache_simulation_active(&self, real_input_tokens: i32) -> bool {
+        self.enabled && real_input_tokens >= self.min_tokens_to_trigger
+    }
+
+    /// 依据采样结果与报告 input 计算 cache_read / cache_creation
+    pub fn cache_tokens(&self, sample: &UsageSample, real_input: i32) -> (i32, i32) {
+        if !self.cache_simulation_active(real_input) {
+            return (0, 0);
+        }
+        let reported_input = sample.reported_input(real_input);
+        let cache_read = if self.force_cache_read_tokens > 0 {
+            self.force_cache_read_tokens
+        } else {
+            (reported_input as f64 * self.cache_hit_ratio) as i32
+        };
+        let cache_creation = if self.force_cache_creation_tokens > 0 {
+            self.force_cache_creation_tokens
+        } else {
+            (reported_input as f64 * self.cache_creation_ratio) as i32
+        };
+        (cache_read, cache_creation)
     }
 }
 
@@ -401,5 +586,127 @@ impl Config {
         fs::write(path, content)
             .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_simulation_tests {
+    use super::*;
+
+    fn base() -> CacheSimulationConfig {
+        CacheSimulationConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn disabled_reports_real_values() {
+        let cfg = CacheSimulationConfig::default();
+        let sample = cfg.sample();
+        assert!(!sample.simulated);
+        let usage = sample.to_usage_json(1234, 567);
+        assert_eq!(usage["input_tokens"], 1234);
+        assert_eq!(usage["output_tokens"], 567);
+    }
+
+    #[test]
+    fn absolute_range_ignores_real_tokens() {
+        let cfg = CacheSimulationConfig {
+            input_tokens_range_min: 3000,
+            input_tokens_range_max: 5000,
+            output_tokens_range_min: 800,
+            output_tokens_range_max: 900,
+            ..base()
+        };
+        // 不同真实值、多次采样都必须落在区间内
+        for _ in 0..50 {
+            let sample = cfg.sample();
+            let usage = sample.to_usage_json(10, 20);
+            let input = usage["input_tokens"].as_i64().unwrap();
+            let output = usage["output_tokens"].as_i64().unwrap();
+            assert!((3000..=5000).contains(&input), "input={input}");
+            assert!((800..=900).contains(&output), "output={output}");
+        }
+    }
+
+    #[test]
+    fn range_takes_priority_over_force() {
+        let cfg = CacheSimulationConfig {
+            input_tokens_range_min: 3000,
+            input_tokens_range_max: 3000,
+            force_input_tokens: 999,
+            ..base()
+        };
+        let usage = cfg.sample().to_usage_json(100, 100);
+        assert_eq!(usage["input_tokens"], 3000);
+    }
+
+    #[test]
+    fn force_takes_priority_over_multiplier() {
+        let cfg = CacheSimulationConfig {
+            force_input_tokens: 777,
+            input_tokens_multiplier: 0.1,
+            ..base()
+        };
+        let usage = cfg.sample().to_usage_json(10000, 100);
+        assert_eq!(usage["input_tokens"], 777);
+        // output 未强制，走倍率
+        assert_eq!(usage["output_tokens"], 10);
+    }
+
+    #[test]
+    fn multiplier_applies_below_trigger_threshold() {
+        // 流式与非流式必须同语义：阈值只影响 cache 字段，不影响倍率
+        let cfg = CacheSimulationConfig {
+            min_tokens_to_trigger: 1000,
+            input_tokens_multiplier: 0.5,
+            ..base()
+        };
+        let sample = cfg.sample();
+        let usage = sample.to_usage_json(100, 100);
+        assert_eq!(usage["input_tokens"], 50);
+        let (read, creation) = cfg.cache_tokens(&sample, 100);
+        assert_eq!(read, 0);
+        assert_eq!(creation, 0);
+    }
+
+    #[test]
+    fn same_sample_yields_consistent_usage_across_calls() {
+        // 一次采样，多次用不同真实值渲染：随机因子不变，避免 message_start
+        // 与 message_delta 报出互相矛盾的数字
+        let cfg = CacheSimulationConfig {
+            random_multiplier: true,
+            input_multiplier_min: 0.1,
+            input_multiplier_max: 0.9,
+            ..base()
+        };
+        let sample = cfg.sample();
+        let a = sample.to_usage_json(1000, 100);
+        let b = sample.to_usage_json(1000, 100);
+        assert_eq!(a["input_tokens"], b["input_tokens"]);
+    }
+
+    #[test]
+    fn range_min_greater_than_max_collapses_to_min() {
+        let cfg = CacheSimulationConfig {
+            input_tokens_range_min: 500,
+            input_tokens_range_max: 200,
+            ..base()
+        };
+        let usage = cfg.sample().to_usage_json(1, 1);
+        assert_eq!(usage["input_tokens"], 500);
+    }
+
+    #[test]
+    fn zero_max_means_range_disabled() {
+        let cfg = CacheSimulationConfig {
+            input_tokens_range_min: 500,
+            input_tokens_range_max: 0,
+            input_tokens_multiplier: 1.0,
+            ..base()
+        };
+        let usage = cfg.sample().to_usage_json(42, 42);
+        assert_eq!(usage["input_tokens"], 42);
     }
 }

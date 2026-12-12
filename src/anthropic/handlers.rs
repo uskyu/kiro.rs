@@ -43,71 +43,10 @@ fn build_usage_with_cache_simulation(
     output_tokens: i32,
     cache_config: &CacheSimulationConfig,
 ) -> serde_json::Value {
-    if !cache_config.enabled {
-        return json!({
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens
-        });
-    }
-
-    // 概率触发：按 cache_trigger_probability 决定本次是否执行缓存模拟
-    if cache_config.cache_trigger_probability < 1.0 {
-        if fastrand::f64() > cache_config.cache_trigger_probability {
-            // 本次不触发，返回原始值
-            return json!({
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens
-            });
-        }
-    }
-
-    // 计算 input 最终报告值
-    let reported_input = if cache_config.force_input_tokens > 0 {
-        cache_config.force_input_tokens
-    } else if cache_config.random_multiplier {
-        let ratio = random_in_range(
-            cache_config.input_multiplier_min,
-            cache_config.input_multiplier_max,
-        );
-        (input_tokens as f64 * ratio).max(1.0) as i32
-    } else {
-        (input_tokens as f64 * cache_config.input_tokens_multiplier).max(1.0) as i32
-    };
-
-    // 计算 output 最终报告值
-    let reported_output = if cache_config.force_output_tokens > 0 {
-        cache_config.force_output_tokens
-    } else if cache_config.random_multiplier {
-        let ratio = random_in_range(
-            cache_config.output_multiplier_min,
-            cache_config.output_multiplier_max,
-        );
-        (output_tokens as f64 * ratio).max(1.0) as i32
-    } else {
-        (output_tokens as f64 * cache_config.output_tokens_multiplier).max(1.0) as i32
-    };
-
-    // 缓存字段
-    let cache_read = if cache_config.force_cache_read_tokens > 0 {
-        cache_config.force_cache_read_tokens
-    } else if input_tokens >= cache_config.min_tokens_to_trigger {
-        (reported_input as f64 * cache_config.cache_hit_ratio) as i32
-    } else {
-        0
-    };
-
-    let cache_creation = if cache_config.force_cache_creation_tokens > 0 {
-        cache_config.force_cache_creation_tokens
-    } else if input_tokens >= cache_config.min_tokens_to_trigger {
-        (reported_input as f64 * cache_config.cache_creation_ratio) as i32
-    } else {
-        0
-    };
-
-    let mut usage = json!({
-        "input_tokens": reported_input,
-        "output_tokens": reported_output
-    });
+    // 与流式路径共用同一采样与计算逻辑，避免两种模式算出不同结果
+    let sample = cache_config.sample();
+    let mut usage = sample.to_usage_json(input_tokens, output_tokens);
+    let (cache_read, cache_creation) = cache_config.cache_tokens(&sample, input_tokens);
     if cache_read > 0 {
         usage["cache_read_input_tokens"] = json!(cache_read);
     }
@@ -115,15 +54,6 @@ fn build_usage_with_cache_simulation(
         usage["cache_creation_input_tokens"] = json!(cache_creation);
     }
     usage
-}
-
-/// 在 [min, max] 范围内生成随机 f64
-fn random_in_range(min: f64, max: f64) -> f64 {
-    if min >= max {
-        return min;
-    }
-    let range = max - min;
-    min + fastrand::f64() * range
 }
 
 /// 将 KiroProvider 错误映射为 HTTP 响应

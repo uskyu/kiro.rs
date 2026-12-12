@@ -27,6 +27,10 @@ export function CacheSimulationPanel() {
   const [forceOutputTokens, setForceOutputTokens] = useState(0)
   const [forceCacheReadTokens, setForceCacheReadTokens] = useState(0)
   const [forceCacheCreationTokens, setForceCacheCreationTokens] = useState(0)
+  const [inputTokensRangeMin, setInputTokensRangeMin] = useState(0)
+  const [inputTokensRangeMax, setInputTokensRangeMax] = useState(0)
+  const [outputTokensRangeMin, setOutputTokensRangeMin] = useState(0)
+  const [outputTokensRangeMax, setOutputTokensRangeMax] = useState(0)
 
   useEffect(() => {
     if (data) {
@@ -47,6 +51,10 @@ export function CacheSimulationPanel() {
       setForceOutputTokens(data.forceOutputTokens)
       setForceCacheReadTokens(data.forceCacheReadTokens)
       setForceCacheCreationTokens(data.forceCacheCreationTokens)
+      setInputTokensRangeMin(data.inputTokensRangeMin ?? 0)
+      setInputTokensRangeMax(data.inputTokensRangeMax ?? 0)
+      setOutputTokensRangeMin(data.outputTokensRangeMin ?? 0)
+      setOutputTokensRangeMax(data.outputTokensRangeMax ?? 0)
     }
   }, [data])
 
@@ -70,6 +78,10 @@ export function CacheSimulationPanel() {
         forceOutputTokens,
         forceCacheReadTokens,
         forceCacheCreationTokens,
+        inputTokensRangeMin,
+        inputTokensRangeMax,
+        outputTokensRangeMin,
+        outputTokensRangeMax,
       },
       {
         onSuccess: () => toast.success('缓存模拟配置已保存'),
@@ -97,6 +109,10 @@ export function CacheSimulationPanel() {
       setForceOutputTokens(data.forceOutputTokens)
       setForceCacheReadTokens(data.forceCacheReadTokens)
       setForceCacheCreationTokens(data.forceCacheCreationTokens)
+      setInputTokensRangeMin(data.inputTokensRangeMin ?? 0)
+      setInputTokensRangeMax(data.inputTokensRangeMax ?? 0)
+      setOutputTokensRangeMin(data.outputTokensRangeMin ?? 0)
+      setOutputTokensRangeMax(data.outputTokensRangeMax ?? 0)
     }
   }
 
@@ -140,10 +156,73 @@ export function CacheSimulationPanel() {
 
         {enabled && (
           <>
-            {/* ===== 1. 强制覆盖（优先级最高） ===== */}
+            {/* ===== 0. 绝对数值区间（优先级最高） ===== */}
+            <div className="border rounded-lg p-3 space-y-3 bg-purple-50/50 dark:bg-purple-950/20">
+              <p className="text-xs font-medium text-purple-700 dark:text-purple-400">
+                0. 绝对数值区间（填上限 &gt;0 即启用：每次请求在该区间内随机取一个数，与真实 token 无关）
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs text-muted-foreground">
+                    input_tokens 区间 [min, max]
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      min="0"
+                      value={inputTokensRangeMin}
+                      onChange={(e) => setInputTokensRangeMin(Number(e.target.value))}
+                      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                      placeholder="min"
+                    />
+                    <span className="self-center text-xs">~</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={inputTokensRangeMax}
+                      onChange={(e) => setInputTokensRangeMax(Number(e.target.value))}
+                      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                      placeholder="max"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-muted-foreground">
+                    output_tokens 区间 [min, max]
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      min="0"
+                      value={outputTokensRangeMin}
+                      onChange={(e) => setOutputTokensRangeMin(Number(e.target.value))}
+                      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                      placeholder="min"
+                    />
+                    <span className="self-center text-xs">~</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={outputTokensRangeMax}
+                      onChange={(e) => setOutputTokensRangeMax(Number(e.target.value))}
+                      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+                      placeholder="max"
+                    />
+                  </div>
+                </div>
+                <div className="col-span-2">
+                  <p className="text-xs text-purple-600 dark:text-purple-400">
+                    上限填 0 = 未启用。填了（如 3000 ~ 5000）则本请求的 input/output 直接在该范围内随机，
+                    不再基于真实 token 打折；同一响应内只抽一次，message_start 与 message_delta 保持一致。
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* ===== 1. 强制覆盖 ===== */}
             <div className="border rounded-lg p-3 space-y-3 bg-red-50/50 dark:bg-red-950/20">
               <p className="text-xs font-medium text-red-700 dark:text-red-400">
-                1. 强制覆盖（填 &gt;0 = 写死该字段，填 0 = 走下面的倍率/随机）
+                1. 强制覆盖（填 &gt;0 = 写死该字段；未启用上面的区间时按此值）
               </p>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">

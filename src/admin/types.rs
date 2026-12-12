@@ -336,6 +336,14 @@ pub struct CacheSimulationResponse {
     pub force_cache_read_tokens: i32,
     /// 强制覆盖：cache_creation_input_tokens 固定值
     pub force_cache_creation_tokens: i32,
+    /// 绝对区间：input 下限
+    pub input_tokens_range_min: i32,
+    /// 绝对区间：input 上限（<=0 表示未启用）
+    pub input_tokens_range_max: i32,
+    /// 绝对区间：output 下限
+    pub output_tokens_range_min: i32,
+    /// 绝对区间：output 上限（<=0 表示未启用）
+    pub output_tokens_range_max: i32,
 }
 
 /// 设置缓存模拟配置请求
@@ -389,6 +397,18 @@ pub struct SetCacheSimulationRequest {
     /// 强制覆盖：cache_creation_input_tokens 固定值
     #[serde(default)]
     pub force_cache_creation_tokens: i32,
+    /// 绝对区间：input 下限
+    #[serde(default)]
+    pub input_tokens_range_min: i32,
+    /// 绝对区间：input 上限（<=0 表示未启用）
+    #[serde(default)]
+    pub input_tokens_range_max: i32,
+    /// 绝对区间：output 下限
+    #[serde(default)]
+    pub output_tokens_range_min: i32,
+    /// 绝对区间：output 上限（<=0 表示未启用）
+    #[serde(default)]
+    pub output_tokens_range_max: i32,
 }
 
 fn default_multiplier() -> f64 {
