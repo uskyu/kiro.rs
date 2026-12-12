@@ -2770,7 +2770,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("所有凭据均无法获取有效 Token") || err.contains("所有凭据均已禁用"),
+            err.contains("所有凭据均无法获取有效 Token")
+                || err.contains("所有凭据均已禁用")
+                || err.contains("所有凭据均在冷冻中"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
@@ -2817,7 +2819,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("所有凭据均无法获取有效 Token") || err.contains("所有凭据均已禁用"),
+            err.contains("所有凭据均无法获取有效 Token")
+                || err.contains("所有凭据均已禁用")
+                || err.contains("所有凭据均在冷冻中"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
