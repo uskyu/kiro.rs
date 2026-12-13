@@ -584,6 +584,23 @@ const SLOT_WAIT_POLL_MS: u64 = 100;
 /// 避免同一账号在同一秒内被反复打爆。
 const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 5;
 
+/// 判断凭据是否仍处于 429 冷却期
+fn is_cooling_down(cooldown_until: Option<Instant>, now: Instant) -> bool {
+    matches!(cooldown_until, Some(until) if until > now)
+}
+
+/// 把 `last_used_at` 转成可排序的秩：从未使用过的排最前（返回 0）
+///
+/// 用于 sub 模式「排序键相同时优先用最久没被使用的凭据」。
+fn last_used_rank(last_used_at: &Option<String>) -> u64 {
+    match last_used_at {
+        None => 0,
+        Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
+            .map(|dt| dt.timestamp().max(0) as u64)
+            .unwrap_or(0),
+    }
+}
+
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
 /// 统计数据持久化防抖间隔
