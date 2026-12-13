@@ -2,7 +2,7 @@
 
 use axum::{
     Router, middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 
 use super::{
@@ -11,8 +11,8 @@ use super::{
         get_all_credentials, get_cache_simulation, get_credential_balance, get_freeze_config,
         get_load_balancing_mode, get_model_system_prompts, get_stats, get_system_prompt,
         reset_failure_count, set_cache_simulation, set_credential_disabled,
-        set_credential_priority, set_freeze_config, set_load_balancing_mode,
-        set_model_system_prompts, set_system_prompt, update_credential,
+        set_credential_priority, set_credentials_concurrency, set_freeze_config,
+        set_load_balancing_mode, set_model_system_prompts, set_system_prompt, update_credential,
     },
     middleware::{AdminState, admin_auth_middleware},
 };
@@ -22,6 +22,7 @@ use super::{
 /// # 端点
 /// - `GET /credentials` - 获取所有凭据状态
 /// - `POST /credentials` - 添加新凭据
+/// - `PUT /credentials/concurrency` - 批量设置凭据并发上限
 /// - `DELETE /credentials/:id` - 删除凭据
 /// - `POST /credentials/:id/disabled` - 设置凭据禁用状态
 /// - `POST /credentials/:id/priority` - 设置凭据优先级
@@ -43,6 +44,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(get_all_credentials).post(add_credential),
         )
         .route("/credentials/export", post(export_credentials))
+        .route("/credentials/concurrency", put(set_credentials_concurrency))
         .route(
             "/credentials/{id}",
             delete(delete_credential).put(update_credential),

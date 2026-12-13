@@ -68,6 +68,12 @@ pub struct CredentialStatusItem {
     /// 连续冷冻次数（用于前端展示指数退避进度）
     #[serde(default)]
     pub freeze_count: u32,
+    /// 该凭据最大并发数（同时承接的请求数上限）
+    pub max_concurrency: u32,
+    /// 当前在途请求数
+    pub in_flight: u32,
+    /// 429 冷却剩余秒数（0 = 未冷却）
+    pub cooldown_remaining_secs: u64,
 }
 
 // ============ 操作请求 ============
@@ -86,6 +92,16 @@ pub struct SetDisabledRequest {
 pub struct SetPriorityRequest {
     /// 新优先级值
     pub priority: u32,
+}
+
+/// 批量设置凭据并发上限请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetConcurrencyRequest {
+    /// 要设置的凭据 ID 列表
+    pub ids: Vec<u64>,
+    /// 最大并发数（1..=1000）
+    pub max_concurrency: u32,
 }
 
 /// 添加凭据请求
@@ -176,6 +192,10 @@ pub struct UpdateCredentialRequest {
     /// Machine ID
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub machine_id: Option<Option<String>>,
+
+    /// 最大并发数（缺失=不修改, 取值 1..=1000）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
 }
 
 /// 反序列化 Option<Option<String>>：
@@ -243,7 +263,7 @@ pub struct BalanceResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadBalancingModeResponse {
-    /// 当前模式（"priority" 或 "balanced"）
+    /// 当前模式（"priority" / "balanced" / "sub"）
     pub mode: String,
 }
 
@@ -251,7 +271,7 @@ pub struct LoadBalancingModeResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetLoadBalancingModeRequest {
-    /// 模式（"priority" 或 "balanced"）
+    /// 模式（"priority" / "balanced" / "sub"）
     pub mode: String,
 }
 
@@ -458,5 +478,45 @@ impl AdminErrorResponse {
 
     pub fn internal_error(message: impl Into<String>) -> Self {
         Self::new("internal_error", message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_set_concurrency_request_deserialize() {
+        let json = r#"{"ids": [1, 2, 3], "maxConcurrency": 25}"#;
+        let req: SetConcurrencyRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.ids, vec![1, 2, 3]);
+        assert_eq!(req.max_concurrency, 25);
+    }
+
+    #[test]
+    fn test_set_concurrency_request_missing_field() {
+        // 缺少 maxConcurrency 或 ids 时应反序列化失败，避免静默使用默认值
+        assert!(serde_json::from_str::<SetConcurrencyRequest>(r#"{"ids": [1]}"#).is_err());
+        assert!(
+            serde_json::from_str::<SetConcurrencyRequest>(r#"{"maxConcurrency": 10}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn test_update_credential_request_max_concurrency() {
+        // 字段缺失 → 不修改
+        let req: UpdateCredentialRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(req.max_concurrency, None);
+
+        // 显式设置 → 修改
+        let req: UpdateCredentialRequest =
+            serde_json::from_str(r#"{"maxConcurrency": 32}"#).unwrap();
+        assert_eq!(req.max_concurrency, Some(32));
+    }
+
+    #[test]
+    fn test_set_load_balancing_mode_request_deserialize() {
+        let req: SetLoadBalancingModeRequest = serde_json::from_str(r#"{"mode": "sub"}"#).unwrap();
+        assert_eq!(req.mode, "sub");
     }
 }

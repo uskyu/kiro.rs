@@ -63,6 +63,7 @@ export function CredentialCard({
   const [priorityValue, setPriorityValue] = useState(String(credential.priority))
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [freezeCountdown, setFreezeCountdown] = useState(credential.freezeRemainingSecs || 0)
+  const [cooldownCountdown, setCooldownCountdown] = useState(credential.cooldownRemainingSecs || 0)
 
   // 冷冻倒计时
   useEffect(() => {
@@ -76,6 +77,24 @@ export function CredentialCard({
     }, 1000)
     return () => clearInterval(timer)
   }, [freezeCountdown > 0])
+
+  // 429 冷却倒计时
+  useEffect(() => {
+    setCooldownCountdown(credential.cooldownRemainingSecs || 0)
+  }, [credential.cooldownRemainingSecs])
+
+  useEffect(() => {
+    if (cooldownCountdown <= 0) return
+    const timer = setInterval(() => {
+      setCooldownCountdown((prev) => Math.max(0, prev - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [cooldownCountdown > 0])
+
+  const maxConcurrency = credential.maxConcurrency ?? 0
+  const inFlight = credential.inFlight ?? 0
+  const concurrencyPercent = maxConcurrency > 0 ? (inFlight / maxConcurrency) * 100 : 0
+  const concurrencyHigh = concurrencyPercent > 80
 
   const setDisabled = useSetDisabled()
   const setPriority = useSetPriority()
@@ -159,34 +178,42 @@ export function CredentialCard({
 
   return (
     <>
-      <Card className={credential.isCurrent ? 'ring-2 ring-primary' : ''}>
+      <Card className={credential.isCurrent ? 'ring-2 ring-primary min-w-0 overflow-hidden' : 'min-w-0 overflow-hidden'}>
         <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <Checkbox
                 checked={selected}
                 onCheckedChange={onToggleSelect}
               />
-              <CardTitle className="text-lg flex items-center gap-2">
-                {credential.email || `凭据 #${credential.id}`}
+              <CardTitle className="text-lg flex flex-wrap items-center gap-2 min-w-0">
+                <span className="break-all">
+                  {credential.email || `凭据 #${credential.id}`}
+                </span>
                 {credential.isCurrent && (
-                  <Badge variant="success">当前</Badge>
+                  <Badge variant="success" className="shrink-0 whitespace-nowrap">当前</Badge>
                 )}
                 {credential.disabled && (
-                  <Badge variant="destructive">已禁用</Badge>
+                  <Badge variant="destructive" className="shrink-0 whitespace-nowrap">已禁用</Badge>
                 )}
                 {credential.disabled && freezeCountdown > 0 && (
-                  <Badge variant="warning" className="flex items-center gap-1">
+                  <Badge variant="warning" className="flex items-center gap-1 shrink-0 whitespace-nowrap">
                     <Timer className="h-3 w-3" />
                     {freezeCountdown}s
                     {credential.freezeCount > 0 && ` (${credential.freezeCount}次)`}
                   </Badge>
                 )}
+                {cooldownCountdown > 0 && (
+                  <Badge variant="destructive" className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+                    <Timer className="h-3 w-3" />
+                    冷却 {cooldownCountdown}s
+                  </Badge>
+                )}
                 {credential.disabled && credential.disabledReason && (
-                  <Badge variant="outline">{credential.disabledReason}</Badge>
+                  <Badge variant="outline" className="shrink-0 whitespace-nowrap">{credential.disabledReason}</Badge>
                 )}
                 {credential.authMethod && (
-                  <Badge variant="secondary">
+                  <Badge variant="secondary" className="shrink-0 whitespace-nowrap">
                     {credential.authMethod === 'api_key' ? 'API Key' :
                      credential.authMethod === 'idc' ? 'IdC' :
                      credential.authMethod === 'social' ? 'Social' :
@@ -194,11 +221,11 @@ export function CredentialCard({
                   </Badge>
                 )}
                 {credential.endpoint && (
-                  <Badge variant="outline">{credential.endpoint}</Badge>
+                  <Badge variant="outline" className="shrink-0 whitespace-nowrap">{credential.endpoint}</Badge>
                 )}
               </CardTitle>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <span className="text-sm text-muted-foreground">启用</span>
               <Switch
                 checked={!credential.disabled}
@@ -277,6 +304,20 @@ export function CredentialCard({
               <span className="text-muted-foreground">成功次数：</span>
               <span className="font-medium">{credential.successCount}</span>
             </div>
+            <div>
+              <span className="text-muted-foreground">并发：</span>
+              <span className={`font-medium ${concurrencyHigh ? 'text-orange-500' : ''}`}>
+                {inFlight} / {maxConcurrency}
+              </span>
+              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    concurrencyHigh ? 'bg-orange-500' : 'bg-green-500'
+                  }`}
+                  style={{ width: `${Math.min(concurrencyPercent, 100)}%` }}
+                />
+              </div>
+            </div>
             <div className="col-span-2">
               <span className="text-muted-foreground">最后调用：</span>
               <span className="font-medium">{formatLastUsed(credential.lastUsedAt)}</span>
@@ -305,9 +346,9 @@ export function CredentialCard({
               )}
             </div>
             {credential.hasProxy && (
-              <div className="col-span-2">
+              <div className="col-span-2 min-w-0">
                 <span className="text-muted-foreground">代理：</span>
-                <span className="font-medium">{credential.proxyUrl}</span>
+                <span className="font-medium break-all">{credential.proxyUrl}</span>
               </div>
             )}
             {credential.hasProfileArn && (

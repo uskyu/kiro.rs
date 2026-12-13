@@ -417,6 +417,12 @@ struct CredentialEntry {
     freeze_duration: StdDuration,
     /// 连续冷冻次数（用于指数退避计算）
     freeze_count: u32,
+    /// 该凭据最大并发数（同时承接的请求数上限）
+    max_concurrency: u32,
+    /// 当前在途请求数
+    in_flight: u32,
+    /// 429 冷却到期时间（`None` 表示未冷却）
+    cooldown_until: Option<Instant>,
 }
 
 /// 禁用原因
@@ -506,6 +512,15 @@ pub struct CredentialEntrySnapshot {
     /// 连续冷冻次数
     #[serde(default)]
     pub freeze_count: u32,
+    /// 该凭据最大并发数
+    #[serde(default)]
+    pub max_concurrency: u32,
+    /// 当前在途请求数
+    #[serde(default)]
+    pub in_flight: u32,
+    /// 429 冷却剩余秒数（0 = 未冷却）
+    #[serde(default)]
+    pub cooldown_remaining_secs: u64,
 }
 
 /// 凭据管理器状态快照
@@ -553,6 +568,21 @@ pub struct MultiTokenManager {
     /// 冷冻策略（Admin 可动态修改，决定各原因的基础/最大冷冻时长）
     freeze_policy: Mutex<FreezePolicy>,
 }
+
+/// 默认单凭据并发上限
+///
+/// 依据压测结论：单账号并发 ≤15 完全稳定，30 开始零星 429，50 时失败率 25%~37%。
+/// 取 25 作为保守默认值，可在 Admin 按账号调高。
+const DEFAULT_MAX_CONCURRENCY: u32 = 25;
+
+/// sub 模式下槽位占满时的轮询间隔（毫秒）
+const SLOT_WAIT_POLL_MS: u64 = 100;
+
+/// 429 冷却兜底时长（秒）
+///
+/// 上游 429 是短时窗限流，实测等待 1~2 秒即可恢复。取 5 秒留出余量，
+/// 避免同一账号在同一秒内被反复打爆。
+const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 5;
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
@@ -724,6 +754,9 @@ impl MultiTokenManager {
                     frozen_at: None,
                     freeze_duration: StdDuration::ZERO,
                     freeze_count: 0,
+                    max_concurrency: DEFAULT_MAX_CONCURRENCY,
+                    in_flight: 0,
+                    cooldown_until: None,
                 }
             })
             .collect();
@@ -816,27 +849,32 @@ impl MultiTokenManager {
 
     /// 根据负载均衡模式选择下一个凭据
     ///
-    /// - priority 模式：选择优先级最高（priority 最小）的可用凭据
-    /// - balanced 模式：均衡选择可用凭据
+    /// - `priority` 模式：选择优先级最高（priority 最小）的可用凭据
+    /// - `balanced` 模式：按累计成功次数最少的凭据（历史均衡）
+    /// - `sub` 模式：按实时并发负载调度（参考 sub2api 账号池）
+    ///
+    /// 三种模式都会跳过处于 429 冷却期的凭据。
     ///
     /// # 参数
     /// - `model`: 可选的模型名称，用于过滤支持该模型的凭据（如 opus 模型需要付费订阅）
     fn select_next_credential(&self, model: Option<&str>) -> Option<(u64, KiroCredentials)> {
         let entries = self.entries.lock();
-
-        // 检查是否是 opus 模型
+        let now = Instant::now();
+        let mode = self.load_balancing_mode.lock().clone();
         let is_opus = model
             .map(|m| m.to_lowercase().contains("opus"))
             .unwrap_or(false);
 
-        // 过滤可用凭据
+        // 第一层：硬过滤（启用 / 未冷却 / 支持该模型）
         let available: Vec<_> = entries
             .iter()
             .filter(|e| {
                 if e.disabled {
                     return false;
                 }
-                // 如果是 opus 模型，需要检查订阅等级
+                if is_cooling_down(e.cooldown_until, now) {
+                    return false;
+                }
                 if is_opus && !e.credentials.supports_opus() {
                     return false;
                 }
@@ -848,10 +886,32 @@ impl MultiTokenManager {
             return None;
         }
 
-        let mode = self.load_balancing_mode.lock().clone();
-        let mode = mode.as_str();
+        match mode.as_str() {
+            "sub" => {
+                // 并发感知调度：只考虑还有空槽的凭据，
+                // 按 (优先级, 负载率, 最久未用) 排序取第一个。
+                // 负载率 = 在途数 × 100 / 并发上限，用整数避免浮点比较不稳定。
+                let mut candidates: Vec<_> = available
+                    .into_iter()
+                    .filter(|e| e.in_flight < e.max_concurrency.max(1))
+                    .collect();
 
-        match mode {
+                if candidates.is_empty() {
+                    return None;
+                }
+
+                candidates.sort_by_key(|e| {
+                    let load_rate = (e.in_flight as u64 * 100) / e.max_concurrency.max(1) as u64;
+                    (
+                        e.credentials.priority,
+                        load_rate,
+                        last_used_rank(&e.last_used_at),
+                    )
+                });
+
+                let entry = candidates.first()?;
+                Some((entry.id, entry.credentials.clone()))
+            }
             "balanced" => {
                 // Least-Used 策略：选择成功次数最少的凭据
                 // 平局时按优先级排序（数字越小优先级越高）
@@ -869,16 +929,91 @@ impl MultiTokenManager {
         }
     }
 
-    /// 获取 API 调用上下文
+    /// 占用一个在途槽位
     ///
-    /// 返回绑定了 id、credentials 和 token 的调用上下文
-    /// 确保整个 API 调用过程中使用一致的凭据信息
+    /// `sub` 模式下调度的凭据必须先占槽再发请求，请求结束后由
+    /// [`Self::release_in_flight`] 归还。非 `sub` 模式也记录在途数（供 Admin 展示），
+    /// 只是不据此做淘汰。
+    pub fn acquire_in_flight(&self, id: u64) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        }
+    }
+
+    /// 归还在途槽位
     ///
-    /// 如果 Token 过期或即将过期，会自动刷新
-    /// Token 刷新失败会累计到当前凭据，达到阈值后禁用并切换
+    /// 必须与 [`Self::acquire_in_flight`] 成对调用，且保证只调用一次。
+    pub fn release_in_flight(&self, id: u64) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// 标记凭据进入 429 冷却
     ///
-    /// # 参数
-    /// - `model`: 可选的模型名称，用于过滤支持该模型的凭据（如 opus 模型需要付费订阅）
+    /// 冷却期内该凭据不参与调度，避免同一账号被反复打爆。
+    /// 传入 `None` 时使用默认兜底时长。
+    pub fn mark_rate_limited(&self, id: u64, retry_after: Option<StdDuration>) {
+        let cooldown =
+            retry_after.unwrap_or_else(|| StdDuration::from_secs(DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
+        let until = Instant::now() + cooldown;
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            // 只延长不缩短，避免并发场景下后来的短冷却覆盖已有长冷却
+            entry.cooldown_until = Some(match entry.cooldown_until {
+                Some(existing) if existing > until => existing,
+                _ => until,
+            });
+            tracing::warn!(
+                "凭据 #{} 因上游限流进入冷却 {}s（在途 {}）",
+                id,
+                cooldown.as_secs(),
+                entry.in_flight
+            );
+        }
+    }
+
+    /// 该凭据是否仍在冷却期
+    pub fn is_rate_limited(&self, id: u64) -> bool {
+        let entries = self.entries.lock();
+        let now = Instant::now();
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| is_cooling_down(e.cooldown_until, now))
+            .unwrap_or(false)
+    }
+
+    /// 批量设置凭据并发上限（Admin API）
+    ///
+    /// 返回实际更新的凭据数量。
+    pub fn set_max_concurrency_for(&self, ids: &[u64], max_concurrency: u32) -> usize {
+        let limit = max_concurrency.max(1);
+        let mut entries = self.entries.lock();
+        let mut updated = 0;
+        for entry in entries.iter_mut() {
+            if ids.contains(&entry.id) {
+                entry.max_concurrency = limit;
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// 设置单个凭据并发上限（Admin API）
+    pub fn set_credential_max_concurrency(&self, id: u64, max_concurrency: u32) -> bool {
+        let mut entries = self.entries.lock();
+        match entries.iter_mut().find(|e| e.id == id) {
+            Some(entry) => {
+                entry.max_concurrency = max_concurrency.max(1);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub async fn acquire_context(&self, model: Option<&str>) -> anyhow::Result<CallContext> {
         let total = self.total_count();
         let max_attempts = (total * MAX_FAILURES_PER_CREDENTIAL as usize).max(1);
@@ -896,18 +1031,23 @@ impl MultiTokenManager {
             }
 
             let (id, credentials) = {
-                let is_balanced = self.load_balancing_mode.lock().as_str() == "balanced";
+                let mode = self.load_balancing_mode.lock().clone();
 
-                // balanced 模式：每次请求都重新均衡选择，不固定 current_id
+                // sub / balanced 模式：每次请求都重新调度，不固定 current_id
                 // priority 模式：优先使用 current_id 指向的凭据
-                let current_hit = if is_balanced {
+                let current_hit = if mode == "balanced" || mode == "sub" {
                     None
                 } else {
                     let entries = self.entries.lock();
                     let current_id = *self.current_id.lock();
+                    let now = Instant::now();
                     entries
                         .iter()
-                        .find(|e| e.id == current_id && !e.disabled)
+                        .find(|e| {
+                            e.id == current_id
+                                && !e.disabled
+                                && !is_cooling_down(e.cooldown_until, now)
+                        })
                         .map(|e| (e.id, e.credentials.clone()))
                 };
 
@@ -953,7 +1093,42 @@ impl MultiTokenManager {
                                 continue;
                             }
                             ThawResult::NoneRecoverable => {
-                                // 所有凭据都是不可自动恢复的（Manual/InvalidConfig）
+                                // 所有凭据都已禁用且不可自动恢复。
+                                // 但 sub 模式下还有另一种情况：凭据都活着，只是槽位占满。
+                                // 这种应该等一会儿（有请求会结束、释放槽位），而不是直接失败。
+                                let mode = self.load_balancing_mode.lock().clone();
+                                let has_alive = {
+                                    let entries = self.entries.lock();
+                                    let now = Instant::now();
+                                    entries.iter().any(|e| {
+                                        !e.disabled && !is_cooling_down(e.cooldown_until, now)
+                                    })
+                                };
+
+                                if mode == "sub" && has_alive {
+                                    let remaining_budget = wait_budget.saturating_sub(waited);
+                                    if remaining_budget.is_zero() {
+                                        anyhow::bail!(
+                                            "所有凭据的并发槽位均已占满（可用: {}/{}）",
+                                            self.available_count(),
+                                            total
+                                        );
+                                    }
+                                    let wait = StdDuration::from_millis(
+                                        SLOT_WAIT_POLL_MS.min(remaining_budget.as_millis() as u64),
+                                    )
+                                    .max(StdDuration::from_millis(1));
+                                    tracing::debug!(
+                                        "sub 模式：所有凭据槽位占满，等待 {}ms 后重试（剩余预算 {}s）",
+                                        wait.as_millis(),
+                                        remaining_budget.as_secs()
+                                    );
+                                    tokio::time::sleep(wait).await;
+                                    waited += wait;
+                                    attempt_count += 1;
+                                    continue;
+                                }
+
                                 let entries = self.entries.lock();
                                 let available = entries.iter().filter(|e| !e.disabled).count();
                                 anyhow::bail!(
@@ -1096,6 +1271,9 @@ impl MultiTokenManager {
         }
     }
 
+    /// 选择优先级最高的未禁用凭据作为当前凭据（内部方法）
+    ///
+    /// 纯粹按优先级选择，不排除当前凭据，用于优先级变更后立即生效
     /// 选择优先级最高的未禁用凭据作为当前凭据（内部方法）
     ///
     /// 纯粹按优先级选择，不排除当前凭据，用于优先级变更后立即生效
@@ -1779,6 +1957,13 @@ impl MultiTokenManager {
                         })
                         .unwrap_or(0),
                     freeze_count: e.freeze_count,
+                    max_concurrency: e.max_concurrency,
+                    in_flight: e.in_flight,
+                    cooldown_remaining_secs: e
+                        .cooldown_until
+                        .filter(|until| *until > Instant::now())
+                        .map(|until| until.saturating_duration_since(Instant::now()).as_secs())
+                        .unwrap_or(0),
                 })
                 .collect(),
             current_id,
@@ -2092,6 +2277,9 @@ impl MultiTokenManager {
                 frozen_at: None,
                 freeze_duration: StdDuration::ZERO,
                 freeze_count: 0,
+                max_concurrency: DEFAULT_MAX_CONCURRENCY,
+                in_flight: 0,
+                cooldown_until: None,
             });
         }
 
@@ -2319,8 +2507,11 @@ impl MultiTokenManager {
     /// 设置负载均衡模式（Admin API）
     pub fn set_load_balancing_mode(&self, mode: String) -> anyhow::Result<()> {
         // 验证模式值
-        if mode != "priority" && mode != "balanced" {
-            anyhow::bail!("无效的负载均衡模式: {}", mode);
+        if mode != "priority" && mode != "balanced" && mode != "sub" {
+            anyhow::bail!(
+                "无效的负载均衡模式: {}（可选 priority / balanced / sub）",
+                mode
+            );
         }
 
         let previous_mode = self.get_load_balancing_mode();
@@ -3041,5 +3232,139 @@ mod tests {
 
         assert_eq!(credentials.effective_auth_region(&config), "auth-only");
         assert_eq!(credentials.effective_api_region(&config), "api-only");
+    }
+
+    // ============ sub 调度模式 ============
+
+    /// 构造 3 个凭据的 manager，并切到 sub 模式
+    fn sub_manager() -> MultiTokenManager {
+        let config = Config::default();
+        let creds = vec![
+            KiroCredentials::default(),
+            KiroCredentials::default(),
+            KiroCredentials::default(),
+        ];
+        let manager = MultiTokenManager::new(config, creds, None, None, false).unwrap();
+        manager.set_load_balancing_mode("sub".to_string()).unwrap();
+        manager
+    }
+
+    #[test]
+    fn test_sub_mode_prefers_idle_credential() {
+        let manager = sub_manager();
+
+        // 凭据 1 占满 25 个槽，2/3 空闲
+        manager.set_credential_max_concurrency(1, 25);
+        for _ in 0..25 {
+            manager.acquire_in_flight(1);
+        }
+
+        // 应调度到 2 或 3，而不是满载的 1
+        let picked = manager.select_next_credential(None).unwrap().0;
+        assert_ne!(picked, 1, "满载凭据不应被选中");
+    }
+
+    #[test]
+    fn test_sub_mode_returns_none_when_all_full() {
+        let manager = sub_manager();
+        for id in [1, 2, 3] {
+            manager.set_credential_max_concurrency(id, 1);
+            manager.acquire_in_flight(id);
+        }
+        assert!(
+            manager.select_next_credential(None).is_none(),
+            "所有凭据槽位占满时应返回 None"
+        );
+    }
+
+    #[test]
+    fn test_sub_mode_skips_cooling_down_credential() {
+        let manager = sub_manager();
+        manager.mark_rate_limited(1, Some(StdDuration::from_secs(60)));
+
+        // 冷却中的 1 号不应被选中
+        for _ in 0..10 {
+            let picked = manager.select_next_credential(None).unwrap().0;
+            assert_ne!(picked, 1, "冷却中的凭据不应被调度");
+        }
+    }
+
+    #[test]
+    fn test_in_flight_balanced_acquire_release() {
+        let manager = sub_manager();
+        manager.acquire_in_flight(1);
+        manager.acquire_in_flight(1);
+        let snap = manager.snapshot();
+        let e = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(e.in_flight, 2);
+
+        manager.release_in_flight(1);
+        let snap = manager.snapshot();
+        let e = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(e.in_flight, 1);
+
+        // 释放到 0 后再释放不应下溢
+        manager.release_in_flight(1);
+        manager.release_in_flight(1);
+        let snap = manager.snapshot();
+        let e = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(e.in_flight, 0);
+    }
+
+    #[test]
+    fn test_mark_rate_limited_never_shortens() {
+        let manager = sub_manager();
+        manager.mark_rate_limited(1, Some(StdDuration::from_secs(60)));
+        // 再来一次更短的冷却，不应缩短已有的
+        manager.mark_rate_limited(1, Some(StdDuration::from_secs(1)));
+
+        let snap = manager.snapshot();
+        let e = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert!(
+            e.cooldown_remaining_secs >= 55,
+            "短冷却不应缩短已有冷却，实际 {}",
+            e.cooldown_remaining_secs
+        );
+    }
+
+    #[test]
+    fn test_set_max_concurrency_bulk() {
+        let manager = sub_manager();
+        let n = manager.set_max_concurrency_for(&[1, 2], 40);
+        assert_eq!(n, 2);
+
+        let snap = manager.snapshot();
+        for e in &snap.entries {
+            if e.id <= 2 {
+                assert_eq!(e.max_concurrency, 40, "凭据 {} 应为 40", e.id);
+            } else {
+                assert_eq!(e.max_concurrency, DEFAULT_MAX_CONCURRENCY);
+            }
+        }
+    }
+
+    #[test]
+    fn test_set_max_concurrency_rejects_zero() {
+        let manager = sub_manager();
+        manager.set_credential_max_concurrency(1, 0);
+        let snap = manager.snapshot();
+        let e = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(e.max_concurrency, 1, "0 应被收敛为 1");
+    }
+
+    #[test]
+    fn test_set_load_balancing_mode_accepts_sub() {
+        let manager = sub_manager();
+        assert_eq!(manager.get_load_balancing_mode(), "sub");
+    }
+
+    #[test]
+    fn test_set_load_balancing_mode_rejects_unknown() {
+        let manager = sub_manager();
+        assert!(
+            manager
+                .set_load_balancing_mode("bogus".to_string())
+                .is_err()
+        );
     }
 }
