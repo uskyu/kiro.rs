@@ -315,9 +315,11 @@ pub async fn summarize_compact(
     // 摘要总耗时必须有上限：客户端在压缩期间收不到任何数据，
     // 实测 14 秒会触发 ZCode 等客户端超时断流。
     // 超时则放弃本次摘要，回退到丢弃式（毫秒级）。
-    // 3 秒：压缩机在请求路径上，这段时间客户端收不到任何数据。
-    // 8 秒实测会被 ZCode 判超时断流；3 秒是「能摘要就摘要，不能就快速回退」的平衡点。
-    const SUMMARY_TIMEOUT: StdDuration = StdDuration::from_secs(3);
+    // 6 秒：SSE 响应头是立即返回的（实测 TTFB < 1ms），压缩耗时只影响
+    // 第一个正文事件的时间，不影响连接建立。实测摘要耗时随上游负载在 3~8 秒
+    // 之间波动，3 秒会让摘要几乎必然失败，6 秒能覆盖多数情况；
+    // 超过则以丢弃式回退（同样能压到安全水位）。
+    const SUMMARY_TIMEOUT: StdDuration = StdDuration::from_secs(6);
 
     let results = match tokio::time::timeout(SUMMARY_TIMEOUT, futures::future::join_all(futs)).await
     {
