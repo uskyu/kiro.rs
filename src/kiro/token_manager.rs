@@ -1040,10 +1040,31 @@ impl MultiTokenManager {
 
         loop {
             if attempt_count >= max_attempts {
+                // 重试预算耗尽。此时可能是：全部冷却中、全部槽位占满、
+                // 或反复 Token 刷新失败。区分一下让排查更快。
+                let now = Instant::now();
+                let (enabled, cooling) = {
+                    let entries = self.entries.lock();
+                    let enabled = entries.iter().filter(|e| !e.disabled).count();
+                    let cooling = entries
+                        .iter()
+                        .filter(|e| !e.disabled && is_cooling_down(e.cooldown_until, now))
+                        .count();
+                    (enabled, cooling)
+                };
+                let reason = if enabled == 0 {
+                    "所有凭据均已禁用"
+                } else if cooling > 0 {
+                    "凭据均在限流冷却或等待解冻，重试预算已耗尽"
+                } else {
+                    "多次重试仍无法获取有效 Token"
+                };
                 anyhow::bail!(
-                    "所有凭据均无法获取有效 Token（可用: {}/{}）",
-                    self.available_count(),
-                    total
+                    "{}（未禁用: {}/{}，其中冷却中: {}）",
+                    reason,
+                    enabled,
+                    total,
+                    cooling
                 );
             }
 
@@ -3049,7 +3070,9 @@ mod tests {
         assert!(
             err.contains("所有凭据均无法获取有效 Token")
                 || err.contains("所有凭据均已禁用")
-                || err.contains("所有凭据均在冷冻中"),
+                || err.contains("所有凭据均在冷冻中")
+                || err.contains("冷却")
+                || err.contains("重试预算"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
@@ -3098,7 +3121,9 @@ mod tests {
         assert!(
             err.contains("所有凭据均无法获取有效 Token")
                 || err.contains("所有凭据均已禁用")
-                || err.contains("所有凭据均在冷冻中"),
+                || err.contains("所有凭据均在冷冻中")
+                || err.contains("冷却")
+                || err.contains("重试预算"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
@@ -3423,7 +3448,7 @@ mod tests {
         );
         assert!(
             err.contains("冷却") || err.contains("等待超时"),
-            "错误信息应说明是冷却/等待超时，实际: {}",
+            "错误信息应说明是冷却或等待超时，实际: {}",
             err
         );
     }
