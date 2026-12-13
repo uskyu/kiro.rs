@@ -237,13 +237,40 @@ pub async fn summarize_compact(
         .min(trigger_limit.saturating_sub(trigger_limit / 10).max(1));
 
     let total = req.messages.len();
-    let keep = config.keep_recent_messages.max(1).min(total);
-    let mut start = total - keep;
     let tools = ToolIndex::build(&req.messages);
+
+    // 保留区起点：先按 keep_recent 条算，再按目标 token 水位自适应。
+    // 消息少但每条很长时（25 条 = 105 万 token），只按条数会导致保留区
+    // 远超目标水位、中段为空，压缩失效。
+    let keep = config.keep_recent_messages.max(1).min(total);
+    let mut start = total.saturating_sub(keep);
+
+    // 若保留区仍超目标水位，继续向前丢弃（最多留 1 条），
+    // 每一步都要求边界合法（user 开头、不拆散 tool_use/tool_result）。
+    while start < total.saturating_sub(1)
+        && estimate_messages_tokens(&req.messages[start..]) > target_limit
+    {
+        let mut next = start + 1;
+        while next < total.saturating_sub(1) && !tools.is_valid_boundary(&req.messages, next) {
+            next += 1;
+        }
+        if next >= total.saturating_sub(1) && !tools.is_valid_boundary(&req.messages, next) {
+            break;
+        }
+        start = next;
+    }
+
+    // 起点回退到合法边界（保留更多而非更少，不影响目标水位的前提下更安全）
     while start > 0 && !tools.is_valid_boundary(&req.messages, start) {
         start -= 1;
     }
     if start == 0 {
+        tracing::warn!(
+            model = %model,
+            original_tokens,
+            message_count = total,
+            "无可安全裁剪的中段，无法摘要压缩，回退到丢弃式"
+        );
         return None;
     }
 
@@ -566,19 +593,32 @@ pub fn maybe_compact(
     let tools = ToolIndex::build(&req.messages);
 
     // 3. 选择裁剪起点
-    // keep_recent_messages 是硬性下限：最近 N 条消息永不参与压缩
+    //
+    // `keep_recent_messages` 是「期望保留条数」，不是硬下限。
+    // 消息条数少但每条很长时（例如 25 条消息占 105 万 token），
+    // 死守 keep_recent 会让压缩完全失效、超长输入原样打给上游，
+    // 上游会静默截断导致模型只看到一小部分内容。
+    // 因此最深处允许丢到只剩 1 条；实际停在哪里由「降到目标水位」决定。
     let total = req.messages.len();
-    let keep = config.keep_recent_messages.max(1).min(total);
-    let max_start = total - keep;
+    let keep = config.keep_recent_messages.max(1);
+    let max_start = total.saturating_sub(1);
     if max_start == 0 {
         tracing::warn!(
             model = %model,
             original_tokens,
             message_count = total,
-            keep_recent = keep,
-            "上下文已超阈值，但消息数不足 keep_recent_messages，无可裁剪历史，原样转发"
+            "只有 1 条消息，无可裁剪历史，原样转发"
         );
         return None;
+    }
+    if keep >= total {
+        tracing::warn!(
+            model = %model,
+            original_tokens,
+            message_count = total,
+            keep_recent = keep,
+            "消息条数少于 keep_recent_messages，将按 token 水位突破该设置继续裁剪"
+        );
     }
 
     // 从最老的开始逐条试探，取「第一个降到目标水位且不破坏交替与工具配对」的起点；
@@ -1011,17 +1051,24 @@ mod tests {
     }
 
     #[test]
-    fn keep_recent_larger_than_total_does_not_panic() {
+    fn keep_recent_larger_than_total_falls_back_to_token_budget() {
+        // 回归测试：keep_recent(100) 远大于总消息数(5)，但总量 60 万 token 严重超标。
+        // 旧实现会「原样转发」把超长输入打给上游，导致上游静默截断。
+        // 正确行为：按 token 水位突破 keep_recent，继续裁剪。
         let mut req = request_with(
             "claude-haiku-4-5-20251001",
             alternating_messages(5, 120_000),
         );
-        let original_len = req.messages.len();
 
-        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(100));
+        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(100))
+            .expect("超长输入必须被压缩，不能因 keep_recent 过大而原样转发");
 
-        assert!(result.is_none(), "保留数超过总消息数时不应压缩");
-        assert_eq!(req.messages.len(), original_len);
+        assert!(result.compacted);
+        assert!(result.dropped_messages > 0, "应至少丢弃部分历史");
+        assert!(
+            result.compacted_tokens < result.original_tokens,
+            "压缩后 token 数必须下降"
+        );
     }
 
     #[test]
