@@ -57,14 +57,55 @@ pub fn set_config(config: CompactionConfig) {
 /// 会静默丢弃大部分内容并返回空结果。因此非 haiku 模型按 550K 估算并留安全余量。
 /// 标称窗口更小的旧模型（如 200K 的 4.5 系列）以标称值为上限，避免阈值超过真实容量。
 fn effective_input_limit(model: &str) -> u64 {
-    let empirical = if model.to_lowercase().contains("haiku") {
-        200_000
-    } else {
-        // sonnet / opus 5.x 实测约 60 万，留安全余量
-        550_000
-    };
+    // 按模型分别设定「实测最大稳定输入」，尽量抬高阈值以减少压缩频率。
+    //
+    // 数据来源：2026-12-13 二分实测（企业号 #4 与个人号 #1 结果一致）
+    //   haiku-4.5      190K 通过 / 200K 拒绝
+    //   sonnet-5       605K 通过 / 610K 拒绝
+    //   sonnet-5-5     605K 通过
+    //   opus-5         605K 通过 / 630K 拒绝
+    //   opus-5-5       605K 通过
+    // 各项均取「通过值再留约 1% 余量」，避免卡在临界点被上游静默截断。
+    let m = model.to_lowercase();
+
+    if m.contains("haiku") {
+        // haiku 全系只有 200K，实测 200K 已拒绝，取 190K
+        return 190_000;
+    }
+
+    // 5.x 系列：实测 605K 稳定通过，取 600K
+    if m.contains("sonnet-5")
+        || m.contains("opus-5")
+        || m.contains("sonnet-5-5")
+        || m.contains("opus-5-5")
+    {
+        return 600_000;
+    }
+
+    // fable 5.1：未单独测上限，与 5.x 同档处理
+    if m.contains("fable") {
+        return 600_000;
+    }
+
+    // 4.6 / 4.7 / 4.8 标称 1M，但未实测；保守取 600K（与 5.x 同档）
+    if m.contains("4-6")
+        || m.contains("4.6")
+        || m.contains("4-7")
+        || m.contains("4.7")
+        || m.contains("4-8")
+        || m.contains("4.8")
+    {
+        return 600_000;
+    }
+
+    // 老模型（opus-4-5 / sonnet-4-5 等）标称 200K，取 190K
     let declared = get_context_window_size(model).max(1) as u64;
-    empirical.min(declared)
+    if declared <= 200_000 {
+        190_000
+    } else {
+        // 其余未知模型：按标称值留 5% 余量
+        (declared as f64 * 0.95) as u64
+    }
 }
 
 /// 上游静默截断的危险水位
@@ -72,7 +113,8 @@ fn effective_input_limit(model: &str) -> u64 {
 /// 实测输入超过约 50 万后，上游会丢弃大部分内容并返回空结果；
 /// haiku 的实际容量则是 200K。
 fn danger_limit(model: &str) -> u64 {
-    effective_input_limit(model).min(500_000)
+    // 危险线 = 实测上限的 90%：超过就该告警/压缩了
+    (effective_input_limit(model) as f64 * 0.9) as u64
 }
 
 /// 压缩结果
@@ -246,7 +288,9 @@ pub async fn summarize_compact(
     // 摘要总耗时必须有上限：客户端在压缩期间收不到任何数据，
     // 实测 14 秒会触发 ZCode 等客户端超时断流。
     // 超时则放弃本次摘要，回退到丢弃式（毫秒级）。
-    const SUMMARY_TIMEOUT: StdDuration = StdDuration::from_secs(8);
+    // 3 秒：压缩机在请求路径上，这段时间客户端收不到任何数据。
+    // 8 秒实测会被 ZCode 判超时断流；3 秒是「能摘要就摘要，不能就快速回退」的平衡点。
+    const SUMMARY_TIMEOUT: StdDuration = StdDuration::from_secs(3);
 
     let results = match tokio::time::timeout(SUMMARY_TIMEOUT, futures::future::join_all(futs)).await
     {
@@ -782,12 +826,15 @@ mod tests {
 
     #[test]
     fn effective_limit_uses_empirical_window() {
-        // haiku 实测 200K，标称同值
-        assert_eq!(effective_input_limit("claude-haiku-4-5-20251001"), 200_000);
-        // sonnet-5 标称 1M，但实测约 60 万，按 550K 保守估算
-        assert_eq!(effective_input_limit("claude-sonnet-5"), 550_000);
-        // 标称 200K 的旧模型以标称值为上限
-        assert_eq!(effective_input_limit("claude-sonnet-4-5-20250929"), 200_000);
+        // 2026-12-13 二分实测值：haiku 200K 拒绝，取 190K
+        assert_eq!(effective_input_limit("claude-haiku-4-5-20251001"), 190_000);
+        // 5.x 系列实测 605K 通过，取 600K
+        assert_eq!(effective_input_limit("claude-sonnet-5"), 600_000);
+        assert_eq!(effective_input_limit("claude-sonnet-5-5"), 600_000);
+        assert_eq!(effective_input_limit("claude-opus-5"), 600_000);
+        assert_eq!(effective_input_limit("claude-opus-5-5"), 600_000);
+        // 标称 200K 的旧模型取 190K
+        assert_eq!(effective_input_limit("claude-sonnet-4-5-20250929"), 190_000);
     }
 
     #[test]
