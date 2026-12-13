@@ -1040,10 +1040,31 @@ impl MultiTokenManager {
 
         loop {
             if attempt_count >= max_attempts {
+                // 重试预算耗尽。此时可能是：全部冷却中、全部槽位占满、
+                // 或反复 Token 刷新失败。区分一下让排查更快。
+                let now = Instant::now();
+                let (enabled, cooling) = {
+                    let entries = self.entries.lock();
+                    let enabled = entries.iter().filter(|e| !e.disabled).count();
+                    let cooling = entries
+                        .iter()
+                        .filter(|e| !e.disabled && is_cooling_down(e.cooldown_until, now))
+                        .count();
+                    (enabled, cooling)
+                };
+                let reason = if enabled == 0 {
+                    "所有凭据均已禁用"
+                } else if cooling > 0 {
+                    "凭据均在限流冷却或等待解冻，重试预算已耗尽"
+                } else {
+                    "多次重试仍无法获取有效 Token"
+                };
                 anyhow::bail!(
-                    "所有凭据均无法获取有效 Token（可用: {}/{}）",
-                    self.available_count(),
-                    total
+                    "{}（未禁用: {}/{}，其中冷却中: {}）",
+                    reason,
+                    enabled,
+                    total,
+                    cooling
                 );
             }
 
@@ -1110,23 +1131,30 @@ impl MultiTokenManager {
                                 continue;
                             }
                             ThawResult::NoneRecoverable => {
-                                // 所有凭据都已禁用且不可自动恢复。
-                                // 但 sub 模式下还有另一种情况：凭据都活着，只是槽位占满。
-                                // 这种应该等一会儿（有请求会结束、释放槽位），而不是直接失败。
-                                let mode = self.load_balancing_mode.lock().clone();
-                                let has_alive = {
+                                // 走到这里说明当前没有「立即可用」的凭据。有两种可恢复情形：
+                                //   a) 429 冷却中 —— 几秒后自动恢复
+                                //   b) 未禁用但并发槽位占满 —— 有请求结束就会释放
+                                // 两种都应该短暂等待，而不是直接失败。
+                                let (has_enabled, has_ready) = {
                                     let entries = self.entries.lock();
                                     let now = Instant::now();
-                                    entries.iter().any(|e| {
-                                        !e.disabled && !is_cooling_down(e.cooldown_until, now)
-                                    })
+                                    let enabled = entries.iter().filter(|e| !e.disabled).count();
+                                    let ready = entries
+                                        .iter()
+                                        .filter(|e| {
+                                            !e.disabled && !is_cooling_down(e.cooldown_until, now)
+                                        })
+                                        .count();
+                                    (enabled, ready)
                                 };
 
-                                if mode == "sub" && has_alive {
+                                // 有未禁用的凭据（哪怕正在冷却或槽满）就值得等。
+                                // 三种模式都适用：429 冷却只有几秒，等它恢复远好于直接失败。
+                                if has_enabled > 0 && has_ready == 0 {
                                     let remaining_budget = wait_budget.saturating_sub(waited);
                                     if remaining_budget.is_zero() {
                                         anyhow::bail!(
-                                            "所有凭据的并发槽位均已占满（可用: {}/{}）",
+                                            "所有凭据均在冷却或并发槽位已满，等待超时（可用: {}/{}）",
                                             self.available_count(),
                                             total
                                         );
@@ -1136,7 +1164,7 @@ impl MultiTokenManager {
                                     )
                                     .max(StdDuration::from_millis(1));
                                     tracing::debug!(
-                                        "sub 模式：所有凭据槽位占满，等待 {}ms 后重试（剩余预算 {}s）",
+                                        "sub 模式：凭据均在冷却或槽位占满，等待 {}ms 后重试（剩余预算 {}s）",
                                         wait.as_millis(),
                                         remaining_budget.as_secs()
                                     );
@@ -3042,7 +3070,9 @@ mod tests {
         assert!(
             err.contains("所有凭据均无法获取有效 Token")
                 || err.contains("所有凭据均已禁用")
-                || err.contains("所有凭据均在冷冻中"),
+                || err.contains("所有凭据均在冷冻中")
+                || err.contains("冷却")
+                || err.contains("重试预算"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
@@ -3091,7 +3121,9 @@ mod tests {
         assert!(
             err.contains("所有凭据均无法获取有效 Token")
                 || err.contains("所有凭据均已禁用")
-                || err.contains("所有凭据均在冷冻中"),
+                || err.contains("所有凭据均在冷冻中")
+                || err.contains("冷却")
+                || err.contains("重试预算"),
             "错误应提示所有凭据不可用，实际: {}",
             err
         );
@@ -3382,6 +3414,42 @@ mod tests {
             manager
                 .set_load_balancing_mode("bogus".to_string())
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_all_cooling_does_not_fail_immediately() {
+        // 回归测试：全部凭据都在 429 冷却时应短暂等待，而不是立刻报
+        // 「所有凭据均已禁用且不可自动恢复」。
+        let manager = sub_manager();
+        for id in [1, 2, 3] {
+            manager.mark_rate_limited(id, Some(StdDuration::from_secs(30)));
+        }
+
+        let started = std::time::Instant::now();
+        let err = manager
+            .acquire_context(None)
+            .await
+            .err()
+            .expect("应最终失败")
+            .to_string();
+
+        // 不应该立刻失败（说明有等待）；也不该死等 30 秒（预算是有限的）
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= StdDuration::from_millis(200),
+            "冷却时应等待而不是立刻失败，实际 {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed <= StdDuration::from_secs(40),
+            "等待应受预算约束，实际 {:?}",
+            elapsed
+        );
+        assert!(
+            err.contains("冷却") || err.contains("等待超时"),
+            "错误信息应说明是冷却或等待超时，实际: {}",
+            err
         );
     }
 }
