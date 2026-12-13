@@ -133,6 +133,10 @@ impl AdminService {
 
         let balance_cache = Self::load_balance_cache_from(&cache_path);
 
+        // 在 `token_manager` 被 move 进结构体之前先读出压缩配置
+        let initial_compaction = serde_json::to_value(&token_manager.config().compaction)
+            .unwrap_or_else(|_| default_compaction_json());
+
         Self {
             token_manager,
             balance_cache: Mutex::new(balance_cache),
@@ -142,12 +146,7 @@ impl AdminService {
             system_prompt_position,
             model_system_prompts,
             cache_simulation,
-            // 从当前配置读取压缩配置；缺失时用默认值
-            compaction: {
-                let initial = serde_json::to_value(&token_manager.config().compaction)
-                    .unwrap_or_else(|_| default_compaction_json());
-                Arc::new(RwLock::new(initial))
-            },
+            compaction: Arc::new(RwLock::new(initial_compaction)),
         }
     }
 

@@ -7,7 +7,7 @@
 //! 说明：这里只处理「长度」，不重写工具历史；tool_use / tool_result 的合法性
 //! 由 converter 的配对校验兜底。裁剪时仍尽量保证配对完整，避免丢失有效信息。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use parking_lot::RwLock;
@@ -52,7 +52,7 @@ pub fn set_config(config: CompactionConfig) {
 
 /// 实际可用输入上限（实测值，比 `get_context_window_size` 的标称值保守）
 ///
-/// 实测 Kiro 侧：haiku 约 200K，sonnet / opus 5.x 来约 60 万；输入超过约 50 万时
+/// 实测 Kiro 侧：haiku 约 200K，sonnet / opus 5.x 约 60 万；输入超过约 50 万时
 /// 会静默丢弃大部分内容并返回空结果。因此非 haiku 模型按 550K 估算并留安全余量。
 /// 标称窗口更小的旧模型（如 200K 的 4.5 系列）以标称值为上限，避免阈值超过真实容量。
 fn effective_input_limit(model: &str) -> u64 {
@@ -88,6 +88,78 @@ pub struct CompactionResult {
     pub compacted: bool,
     /// 丢弃的消息条数
     pub dropped_messages: usize,
+}
+
+/// 消息列表的工具调用索引
+///
+/// 预建一次，避免在反复试探裁剪边界时对每条消息重复扫描。
+struct ToolIndex {
+    /// tool_use id → 所在消息下标
+    tool_use_at: HashMap<String, usize>,
+    /// 每条消息引用的 tool_result tool_use_id
+    tool_result_refs: Vec<Vec<String>>,
+}
+
+impl ToolIndex {
+    fn build(messages: &[Message]) -> Self {
+        let mut tool_use_at = HashMap::new();
+        let mut tool_result_refs = Vec::with_capacity(messages.len());
+
+        for (idx, msg) in messages.iter().enumerate() {
+            let mut refs = Vec::new();
+            if let Value::Array(blocks) = &msg.content {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                tool_use_at.insert(id.to_string(), idx);
+                            }
+                        }
+                        Some("tool_result") => {
+                            if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+                                refs.push(id.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            tool_result_refs.push(refs);
+        }
+
+        Self {
+            tool_use_at,
+            tool_result_refs,
+        }
+    }
+
+    /// 判断 `start` 是否是一个安全的裁剪边界
+    ///
+    /// 条件：
+    /// 1. 首条保留消息必须是 user（保证 user / assistant 交替不被破坏）
+    /// 2. 开头连续的 user 消息中不能有 tool_result 引用已被丢弃的 tool_use
+    ///    （tool_result 只可能引用更早的 tool_use，所以这类引用一定指向丢弃区）
+    fn is_valid_boundary(&self, messages: &[Message], start: usize) -> bool {
+        if start >= messages.len() {
+            return true;
+        }
+        if messages[start].role != "user" {
+            return false;
+        }
+
+        let mut i = start;
+        while i < messages.len() && messages[i].role == "user" {
+            for id in &self.tool_result_refs[i] {
+                // 找不到 tool_use 的孤立 tool_result 交给 converter 清理，不算边界冲突
+                if self.tool_use_at.get(id).is_some_and(|&idx| idx < start) {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+
+        true
+    }
 }
 
 /// 判断是否需要压缩并执行
@@ -145,7 +217,10 @@ pub fn maybe_compact(
         }
     }
 
-    // 2. 计算保留区起点
+    // 2. 预计算每条消息的 token 数与工具索引
+    let msg_tokens: Vec<u64> = req.messages.iter().map(count_message_tokens).collect();
+    let tools = ToolIndex::build(&req.messages);
+
     // keep_recent_messages 是硬性下限：最近 N 条消息永不参与压缩
     let total = req.messages.len();
     let keep = config.keep_recent_messages.max(1).min(total);
@@ -155,7 +230,7 @@ pub fn maybe_compact(
     // 起始点可能落在 assistant 或 tool_result 上，向前回退到合法边界：
     // - 首条保留消息必须是 user，避免破坏 user / assistant 交替
     // - 首条保留 user 不能引用已被丢弃的 tool_use（tool_use / tool_result 不拆散）
-    while start > 0 && !is_valid_boundary(&req.messages, start) {
+    while start > 0 && !tools.is_valid_boundary(&req.messages, start) {
         start -= 1;
     }
 
@@ -171,11 +246,11 @@ pub fn maybe_compact(
     }
 
     // 3. 从中段（最老的开始）持续丢弃，直到降到目标水位或触及 keep_recent 下限
-    let mut compacted_tokens = original_tokens - estimate_messages_tokens(&req.messages[..start]);
+    let mut compacted_tokens = original_tokens - msg_tokens[..start].iter().sum::<u64>();
     while compacted_tokens > target_limit && start < max_start {
-        match next_valid_boundary(&req.messages, start, max_start) {
+        match (start + 1..=max_start).find(|&i| tools.is_valid_boundary(&req.messages, i)) {
             Some(next) => {
-                compacted_tokens -= estimate_messages_tokens(&req.messages[start..next]);
+                compacted_tokens -= msg_tokens[start..next].iter().sum::<u64>();
                 start = next;
             }
             None => {
@@ -230,7 +305,7 @@ pub fn maybe_compact(
 
 /// 估算整个请求（system + messages）的 token 数
 fn estimate_request_tokens(req: &MessagesRequest) -> u64 {
-    let system_tokens = req.system.as_ref().map_or(0, |system| {
+    let system_tokens: u64 = req.system.as_ref().map_or(0, |system| {
         system.iter().map(|s| count_tokens(&s.text)).sum()
     });
     system_tokens + estimate_messages_tokens(&req.messages)
@@ -287,81 +362,6 @@ fn count_block_tokens(block: &Value) -> u64 {
     }
 
     total
-}
-
-/// 判断 `messages[start..]` 是否是一个安全的裁剪边界
-///
-/// 条件：
-/// 1. 首条保留消息必须是 user（保证 user / assistant 交替不被破坏）
-/// 2. 开头连续的 user 消息中不能有 tool_result 引用已被丢弃的 tool_use
-///    （tool_result 只可能引用更早的 tool_use，所以这类引用一定指向丢弃区）
-fn is_valid_boundary(messages: &[Message], start: usize) -> bool {
-    if start >= messages.len() {
-        return true;
-    }
-    if messages[start].role != "user" {
-        return false;
-    }
-
-    let dropped_tool_use_ids = collect_tool_use_ids(&messages[..start]);
-    if dropped_tool_use_ids.is_empty() {
-        return true;
-    }
-
-    // 角色交替被破坏时可能出现连续 user，逐个检查开头连续的 user 消息
-    let mut i = start;
-    while i < messages.len() && messages[i].role == "user" {
-        if has_tool_result_referencing(&messages[i], &dropped_tool_use_ids) {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
-}
-
-/// 在 `(from, max_start]` 范围内查找下一个安全的裁剪边界
-fn next_valid_boundary(messages: &[Message], from: usize, max_start: usize) -> Option<usize> {
-    let mut i = from + 1;
-    while i <= max_start && i < messages.len() {
-        if is_valid_boundary(messages, i) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// 收集消息列表中所有 tool_use 的 id
-fn collect_tool_use_ids(messages: &[Message]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for msg in messages {
-        let Value::Array(blocks) = &msg.content else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                if let Some(id) = block.get("id").and_then(Value::as_str) {
-                    ids.insert(id.to_string());
-                }
-            }
-        }
-    }
-    ids
-}
-
-/// 判断消息中是否存在引用指定 tool_use id 的 tool_result
-fn has_tool_result_referencing(msg: &Message, tool_use_ids: &HashSet<String>) -> bool {
-    let Value::Array(blocks) = &msg.content else {
-        return false;
-    };
-    blocks.iter().any(|block| {
-        block.get("type").and_then(Value::as_str) == Some("tool_result")
-            && block
-                .get("tool_use_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| tool_use_ids.contains(id))
-    })
 }
 
 #[cfg(test)]
@@ -440,6 +440,23 @@ mod tests {
             .collect()
     }
 
+    /// 收集消息列表里所有结构化 tool_use 的 id
+    fn structured_tool_use_ids(messages: &[Message]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for msg in messages {
+            if let Value::Array(blocks) = &msg.content {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            ids.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     #[test]
     fn effective_limit_uses_empirical_window() {
         // haiku 实测 200K，标称同值
@@ -496,7 +513,6 @@ mod tests {
         assert_eq!(result.dropped_messages, 16);
         assert_eq!(req.messages.len(), 5);
         assert_eq!(result.messages.len(), 5);
-        // 首条必须是 user，且角色严格交替，末尾保持 user
         assert_eq!(req.messages[0].role, "user");
         for pair in req.messages.windows(2) {
             assert_ne!(
@@ -506,7 +522,6 @@ mod tests {
             );
         }
         assert_eq!(req.messages.last().unwrap().role, "user");
-        // 最新一条消息必须原样保留
         assert_eq!(req.messages.last().unwrap().content, last_content);
         // system 不在 messages 里，压缩不会改动它
         assert_eq!(req.system.as_ref().unwrap().len(), 1);
@@ -539,10 +554,13 @@ mod tests {
         assert_eq!(req.messages[1].role, "assistant");
 
         // tool_use 与 tool_result 必须一起保留
-        let kept_tool_use_ids = collect_tool_use_ids(&req.messages);
-        assert!(kept_tool_use_ids.contains("toolu_1"), "tool_use 应被保留");
+        assert!(
+            structured_tool_use_ids(&req.messages).contains(&"toolu_1".to_string()),
+            "tool_use 应被保留"
+        );
 
         // 保留区内每个 tool_result 都必须能找到对应的 tool_use
+        let kept_ids = structured_tool_use_ids(&req.messages);
         for msg in &req.messages {
             if let Value::Array(blocks) = &msg.content {
                 for block in blocks {
@@ -552,7 +570,7 @@ mod tests {
                             .and_then(Value::as_str)
                             .expect("tool_result 必须带 tool_use_id");
                         assert!(
-                            kept_tool_use_ids.contains(id),
+                            kept_ids.iter().any(|kept| kept == id),
                             "tool_result 引用了被丢弃的 tool_use: {}",
                             id
                         );
@@ -569,7 +587,8 @@ mod tests {
             alternating_messages(21, 120_000),
         );
 
-        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(5))
+        // keep_recent = 3 时保留最后 3 条（各 30K），可降到目标水位 100K 以下
+        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(3))
             .expect("应触发压缩");
 
         assert!(
@@ -578,9 +597,10 @@ mod tests {
             result.original_tokens,
             result.compacted_tokens
         );
-        // 630K -> 150K（保留 5 条 * 30K），低于触发线 150K 附近的目标水位
-        assert_eq!(result.compacted_tokens, result.original_tokens - 480_000);
-        assert!(result.compacted_tokens < 200_000);
+        // 21 条 * 30000 = 630000，丢弃 18 条后剩 3 条
+        assert_eq!(result.original_tokens, 630_007);
+        assert_eq!(result.compacted_tokens, 90_007);
+        assert!(result.compacted_tokens <= 100_000, "应达到目标水位");
     }
 
     #[test]
