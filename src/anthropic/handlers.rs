@@ -166,6 +166,17 @@ fn map_provider_error(err: Error) -> Response {
         .into_response()
 }
 
+/// 应用上下文自动压缩
+///
+/// 从全局配置读取压缩参数，超阈值时裁剪 `payload.messages`。
+/// 压缩日志由 `compactor::maybe_compact` 统一输出（含未启用时的危险水位告警）。
+fn apply_compaction(payload: &mut MessagesRequest) {
+    let config = super::compactor::current_config();
+    // 先取出模型名，避免 `&mut payload` 与 `&payload.model` 的借用冲突
+    let model = payload.model.clone();
+    let _ = super::compactor::maybe_compact(payload, &model, &config);
+}
+
 fn apply_default_system_prompt(
     payload: &mut MessagesRequest,
     default_system_prompt: &str,
@@ -533,6 +544,12 @@ pub async fn post_messages(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    // 上下文自动压缩：在转换为 Kiro 格式之前裁剪过长历史
+    //
+    // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
+    // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    apply_compaction(&mut payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -1102,6 +1119,12 @@ pub async fn post_messages_cc(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    // 上下文自动压缩：在转换为 Kiro 格式之前裁剪过长历史
+    //
+    // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
+    // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    apply_compaction(&mut payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {

@@ -241,6 +241,31 @@ pub async fn set_cache_simulation(
     }
 }
 
+/// GET /api/admin/config/compaction
+/// 获取上下文压缩配置
+pub async fn get_compaction(State(state): State<AdminState>) -> impl IntoResponse {
+    let cfg = state.service.get_compaction();
+    Json(cfg)
+}
+
+/// PUT /api/admin/config/compaction
+/// 设置上下文压缩配置
+///
+/// 校验规则：
+/// - triggerRatio / targetRatio 必须在 0.1~1.0
+/// - targetRatio 必须小于 triggerRatio（否则压缩后仍会超限）
+/// - strategy 只能是 "drop" 或 "summarize"
+/// - summaryModel 只允许 600K 档模型（haiku 窗口仅 200K，压不了大对话）
+pub async fn set_compaction(
+    State(state): State<AdminState>,
+    Json(payload): Json<crate::admin::types::SetCompactionRequest>,
+) -> impl IntoResponse {
+    match state.service.set_compaction(payload) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
 /// POST /api/admin/credentials/export
 /// 批量导出凭据原始信息（refresh_token、proxy 等）
 pub async fn export_credentials(

@@ -16,10 +16,10 @@ use crate::model::config::{CacheSimulationConfig, Config};
 use super::error::AdminServiceError;
 use super::types::{
     AddCredentialRequest, AddCredentialResponse, BalanceResponse, CacheSimulationResponse,
-    CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
-    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetConcurrencyRequest,
-    SetLoadBalancingModeRequest, SetModelSystemPromptsRequest, SetSystemPromptRequest,
-    SystemPromptResponse,
+    CompactionResponse, CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
+    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetCompactionRequest,
+    SetConcurrencyRequest, SetLoadBalancingModeRequest, SetModelSystemPromptsRequest,
+    SetSystemPromptRequest, SystemPromptResponse,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
@@ -30,6 +30,55 @@ const MIN_MAX_CONCURRENCY: u32 = 1;
 const MAX_MAX_CONCURRENCY: u32 = 1000;
 
 /// 校验凭据并发上限是否在合法范围内
+/// 压缩配置的默认 JSON（配置文件缺失或序列化失败时使用）
+fn default_compaction_json() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+        "triggerRatio": 0.75,
+        "targetRatio": 0.5,
+        "keepRecentMessages": 10,
+        "strategy": "drop",
+        "summaryModel": null
+    })
+}
+
+/// 校验上下文压缩配置
+fn validate_compaction(req: &SetCompactionRequest) -> Result<(), AdminServiceError> {
+    if !(0.1..=1.0).contains(&req.trigger_ratio) {
+        return Err(AdminServiceError::InvalidCredential(
+            "triggerRatio 必须在 0.1 到 1.0 之间".to_string(),
+        ));
+    }
+    if !(0.1..=1.0).contains(&req.target_ratio) {
+        return Err(AdminServiceError::InvalidCredential(
+            "targetRatio 必须在 0.1 到 1.0 之间".to_string(),
+        ));
+    }
+    if req.target_ratio >= req.trigger_ratio {
+        return Err(AdminServiceError::InvalidCredential(
+            "targetRatio 必须小于 triggerRatio，否则压缩后会立刻再次触发".to_string(),
+        ));
+    }
+    if req.strategy != "drop" && req.strategy != "summarize" {
+        return Err(AdminServiceError::InvalidCredential(
+            "strategy 只能是 drop 或 summarize".to_string(),
+        ));
+    }
+    if let Some(ref m) = req.summary_model {
+        if m.to_lowercase().contains("haiku") {
+            return Err(AdminServiceError::InvalidCredential(
+                "haiku 窗口仅 200K，无法压缩长对话，请选 sonnet 或 opus".to_string(),
+            ));
+        }
+    }
+    if req.keep_recent_messages > 200 {
+        return Err(AdminServiceError::InvalidCredential(
+            "keepRecentMessages 不能超过 200".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_max_concurrency(max_concurrency: u32) -> Result<(), AdminServiceError> {
     if !(MIN_MAX_CONCURRENCY..=MAX_MAX_CONCURRENCY).contains(&max_concurrency) {
         return Err(AdminServiceError::InvalidCredential(format!(
@@ -65,6 +114,8 @@ pub struct AdminService {
     model_system_prompts: Arc<RwLock<HashMap<String, String>>>,
     /// 缓存模拟配置（可动态修改）
     cache_simulation: Arc<RwLock<CacheSimulationConfig>>,
+    /// 上下文压缩配置（可动态修改，JSON 形式与配置文件一致）
+    compaction: Arc<RwLock<serde_json::Value>>,
 }
 
 impl AdminService {
@@ -82,6 +133,10 @@ impl AdminService {
 
         let balance_cache = Self::load_balance_cache_from(&cache_path);
 
+        // 在 `token_manager` 被 move 进结构体之前先读出压缩配置
+        let initial_compaction = serde_json::to_value(&token_manager.config().compaction)
+            .unwrap_or_else(|_| default_compaction_json());
+
         Self {
             token_manager,
             balance_cache: Mutex::new(balance_cache),
@@ -91,6 +146,7 @@ impl AdminService {
             system_prompt_position,
             model_system_prompts,
             cache_simulation,
+            compaction: Arc::new(RwLock::new(initial_compaction)),
         }
     }
 
@@ -524,6 +580,85 @@ impl AdminService {
     /// 更新冷冻策略，立即生效
     pub fn set_freeze_policy(&self, policy: crate::kiro::token_manager::FreezePolicy) {
         self.token_manager.set_freeze_policy(policy);
+    }
+
+    /// 获取上下文压缩配置
+    pub fn get_compaction(&self) -> CompactionResponse {
+        let cfg = self.compaction.read().clone();
+        CompactionResponse {
+            enabled: cfg
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            trigger_ratio: cfg
+                .get("triggerRatio")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.75),
+            target_ratio: cfg
+                .get("targetRatio")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5),
+            keep_recent_messages: cfg
+                .get("keepRecentMessages")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10) as usize,
+            strategy: cfg
+                .get("strategy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("drop")
+                .to_string(),
+            summary_model: cfg
+                .get("summaryModel")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        }
+    }
+
+    /// 设置上下文压缩配置（校验后写入内存并持久化）
+    pub fn set_compaction(
+        &self,
+        req: SetCompactionRequest,
+    ) -> Result<CompactionResponse, AdminServiceError> {
+        validate_compaction(&req)?;
+
+        let value = serde_json::json!({
+            "enabled": req.enabled,
+            "triggerRatio": req.trigger_ratio,
+            "targetRatio": req.target_ratio,
+            "keepRecentMessages": req.keep_recent_messages,
+            "strategy": req.strategy,
+            "summaryModel": req.summary_model,
+        });
+
+        let config_path = self
+            .token_manager
+            .config()
+            .config_path()
+            .map(|path| path.to_path_buf())
+            .ok_or_else(|| {
+                AdminServiceError::InternalError("config path is unknown".to_string())
+            })?;
+
+        let mut config = Config::load(&config_path)
+            .with_context(|| format!("failed to reload config: {}", config_path.display()))
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        config.compaction = serde_json::from_value(value.clone())
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+        config
+            .save()
+            .with_context(|| "failed to persist compaction config".to_string())
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+        *self.compaction.write() = value;
+
+        // 同步到全局压缩配置，让 Anthropic 请求路径立即生效（无需重启）
+        if let Ok(cfg) = serde_json::from_value::<crate::model::config::CompactionConfig>(
+            self.compaction.read().clone(),
+        ) {
+            crate::anthropic::compactor::set_config(cfg);
+        }
+
+        Ok(self.get_compaction())
     }
 
     /// 获取缓存模拟配置

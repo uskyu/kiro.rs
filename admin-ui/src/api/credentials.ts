@@ -19,6 +19,8 @@ import type {
   UpdateCredentialRequest,
   SetConcurrencyRequest,
   LoadBalancingMode,
+  CompactionConfigResponse,
+  SetCompactionRequest,
 } from '@/types/api'
 
 // 创建 axios 实例
@@ -159,6 +161,20 @@ export async function setModelSystemPrompts(
     '/config/model-system-prompts',
     req
   )
+  return data
+}
+
+// 获取上下文压缩配置
+export async function getCompaction(): Promise<CompactionConfigResponse> {
+  const { data } = await api.get<CompactionConfigResponse>('/config/compaction')
+  return data
+}
+
+// 设置上下文压缩配置
+export async function setCompaction(
+  config: SetCompactionRequest
+): Promise<CompactionConfigResponse> {
+  const { data } = await api.put<CompactionConfigResponse>('/config/compaction', config)
   return data
 }
 

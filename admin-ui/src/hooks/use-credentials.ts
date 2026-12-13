@@ -21,8 +21,10 @@ import {
   setFreezeConfig,
   updateCredential,
   setBulkConcurrency,
+  getCompaction,
+  setCompaction,
 } from '@/api/credentials'
-import type { AddCredentialRequest, SetCacheSimulationRequest, SetConcurrencyRequest, SetFreezeConfigRequest, UpdateCredentialRequest } from '@/types/api'
+import type { AddCredentialRequest, CompactionConfigResponse, SetCacheSimulationRequest, SetCompactionRequest, SetConcurrencyRequest, SetFreezeConfigRequest, UpdateCredentialRequest } from '@/types/api'
 
 // 查询凭据列表
 export function useCredentials() {
@@ -179,6 +181,25 @@ export function useSetModelSystemPrompts() {
     mutationFn: (req: { modelSystemPrompts: Record<string, string>; systemPromptPosition: string }) => setModelSystemPrompts(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['modelSystemPrompts'] })
+    },
+  })
+}
+
+// 上下文压缩配置
+export function useCompaction() {
+  return useQuery({
+    queryKey: ['compaction'],
+    queryFn: getCompaction,
+  })
+}
+
+export function useSetCompaction() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (config: SetCompactionRequest) => setCompaction(config),
+    onSuccess: (data: CompactionConfigResponse) => {
+      queryClient.setQueryData(['compaction'], data)
+      queryClient.invalidateQueries({ queryKey: ['compaction'] })
     },
   })
 }

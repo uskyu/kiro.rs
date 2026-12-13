@@ -143,6 +143,69 @@ fn default_random_min() -> f64 {
     0.05
 }
 
+/// 上下文自动压缩配置
+///
+/// 当请求估算 token 接近上游实际可用窗口时，主动裁剪较早的对话历史，
+/// 避免 Kiro 静默截断输入并返回空内容（HTTP 200 + `content: []`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionConfig {
+    /// 总开关
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// 触发压缩的输入 token 阈值比例（0.1~1.0）
+    /// 例如 0.75 表示达到模型窗口的 75% 时触发
+    #[serde(default = "default_compaction_threshold")]
+    pub trigger_ratio: f64,
+
+    /// 压缩后目标比例（0.1~1.0），必须小于 trigger_ratio
+    /// 例如 0.5 表示压缩到窗口的 50%
+    #[serde(default = "default_compaction_target")]
+    pub target_ratio: f64,
+
+    /// 压缩时保留最近多少条消息（不参与压缩）
+    #[serde(default = "default_keep_recent")]
+    pub keep_recent_messages: usize,
+
+    /// 压缩策略："drop"（丢弃式，快） 或 "summarize"（摘要式，慢）
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+
+    /// 摘要式压缩使用的模型（为空表示用原请求的模型）
+    #[serde(default)]
+    pub summary_model: Option<String>,
+}
+
+fn default_compaction_threshold() -> f64 {
+    0.75
+}
+
+fn default_compaction_target() -> f64 {
+    0.5
+}
+
+fn default_keep_recent() -> usize {
+    10
+}
+
+fn default_strategy() -> String {
+    "drop".to_string()
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_ratio: default_compaction_threshold(),
+            target_ratio: default_compaction_target(),
+            keep_recent_messages: default_keep_recent(),
+            strategy: default_strategy(),
+            summary_model: None,
+        }
+    }
+}
+
 /// KNA 应用配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,6 +322,13 @@ pub struct Config {
     #[serde(default)]
     pub cache_simulation: CacheSimulationConfig,
 
+    /// 上下文自动压缩配置
+    ///
+    /// 启用后，当请求估算 token 接近上游实际可用窗口时，
+    /// 在转发前主动丢弃较早的对话历史，避免上游静默截断输入。
+    #[serde(default)]
+    pub compaction: CompactionConfig,
+
     /// 配置文件路径（运行时元数据，不写入 JSON）
     #[serde(skip)]
     config_path: Option<PathBuf>,
@@ -346,6 +416,7 @@ impl Default for Config {
             default_endpoint: default_endpoint(),
             endpoints: HashMap::new(),
             cache_simulation: CacheSimulationConfig::default(),
+            compaction: CompactionConfig::default(),
             config_path: None,
         }
     }

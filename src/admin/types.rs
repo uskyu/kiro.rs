@@ -316,6 +316,59 @@ fn default_prompt_position() -> String {
     "prepend".to_string()
 }
 
+// ============ 上下文压缩配置 ============
+
+/// 上下文压缩配置响应
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionResponse {
+    /// 总开关
+    pub enabled: bool,
+    /// 触发压缩的窗口占比（0.1~1.0）
+    pub trigger_ratio: f64,
+    /// 压缩后的目标窗口占比（0.1~1.0），必须小于 trigger_ratio
+    pub target_ratio: f64,
+    /// 压缩时保留最近多少条消息
+    pub keep_recent_messages: usize,
+    /// 压缩策略："drop" 或 "summarize"
+    pub strategy: String,
+    /// 摘要模型（None = 跟随原请求模型）
+    pub summary_model: Option<String>,
+}
+
+/// 设置上下文压缩配置请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCompactionRequest {
+    pub enabled: bool,
+    #[serde(default = "default_trigger_ratio")]
+    pub trigger_ratio: f64,
+    #[serde(default = "default_target_ratio")]
+    pub target_ratio: f64,
+    #[serde(default = "default_keep_recent")]
+    pub keep_recent_messages: usize,
+    #[serde(default = "default_compaction_strategy")]
+    pub strategy: String,
+    #[serde(default)]
+    pub summary_model: Option<String>,
+}
+
+fn default_trigger_ratio() -> f64 {
+    0.75
+}
+
+fn default_target_ratio() -> f64 {
+    0.5
+}
+
+fn default_keep_recent() -> usize {
+    10
+}
+
+fn default_compaction_strategy() -> String {
+    "drop".to_string()
+}
+
 // ============ 缓存模拟配置 ============
 
 /// 缓存模拟配置响应
@@ -518,5 +571,35 @@ mod tests {
     fn test_set_load_balancing_mode_request_deserialize() {
         let req: SetLoadBalancingModeRequest = serde_json::from_str(r#"{"mode": "sub"}"#).unwrap();
         assert_eq!(req.mode, "sub");
+    }
+
+    #[test]
+    fn test_set_compaction_request_deserialize() {
+        let json = r#"{
+            "enabled": true,
+            "triggerRatio": 0.8,
+            "targetRatio": 0.4,
+            "keepRecentMessages": 20,
+            "strategy": "summarize",
+            "summaryModel": "claude-sonnet-5"
+        }"#;
+        let req: SetCompactionRequest = serde_json::from_str(json).unwrap();
+        assert!(req.enabled);
+        assert!((req.trigger_ratio - 0.8).abs() < 1e-9);
+        assert!((req.target_ratio - 0.4).abs() < 1e-9);
+        assert_eq!(req.keep_recent_messages, 20);
+        assert_eq!(req.strategy, "summarize");
+        assert_eq!(req.summary_model.as_deref(), Some("claude-sonnet-5"));
+    }
+
+    #[test]
+    fn test_set_compaction_request_defaults() {
+        let req: SetCompactionRequest = serde_json::from_str(r#"{"enabled": false}"#).unwrap();
+        assert!(!req.enabled);
+        assert!((req.trigger_ratio - 0.75).abs() < 1e-9);
+        assert!((req.target_ratio - 0.5).abs() < 1e-9);
+        assert_eq!(req.keep_recent_messages, 10);
+        assert_eq!(req.strategy, "drop");
+        assert!(req.summary_model.is_none());
     }
 }
