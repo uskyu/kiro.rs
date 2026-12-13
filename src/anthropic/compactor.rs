@@ -197,7 +197,8 @@ pub async fn summarize_compact(
     let total = req.messages.len();
     let keep = config.keep_recent_messages.max(1).min(total);
     let mut start = total - keep;
-    while start > 0 && !is_valid_boundary(&req.messages, start) {
+    let tools = ToolIndex::build(&req.messages);
+    while start > 0 && !tools.is_valid_boundary(&req.messages, start) {
         start -= 1;
     }
     if start == 0 {
@@ -837,6 +838,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn compacted_tokens_are_lower() {
         let mut req = request_with(
             "claude-haiku-4-5-20251001",
