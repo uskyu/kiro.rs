@@ -638,7 +638,6 @@ pub async fn post_messages(
     // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
     // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
     log_request_shape(&payload, "v1");
-    log_request_shape(&payload, "cc");
     apply_compaction(&mut payload, &provider).await;
 
     // 检查是否为 WebSearch 请求
@@ -1214,6 +1213,7 @@ pub async fn post_messages_cc(
     //
     // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
     // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    log_request_shape(&payload, "cc");
     apply_compaction(&mut payload, &provider).await;
 
     // 检查是否为 WebSearch 请求
