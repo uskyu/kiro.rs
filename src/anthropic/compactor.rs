@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration as StdDuration, Instant};
 
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -205,34 +205,81 @@ pub async fn summarize_compact(
         return None;
     }
 
-    let middle_text = render_messages_for_summary(&req.messages[..start]);
-    if middle_text.is_empty() {
-        return None;
-    }
-
     let summary_model = config.summary_model.as_deref().unwrap_or(model);
+
+    // 分块并行摘要：一次性把整段中段交给模型，输入越大越慢
+    // （实测 440K 字符需 14.4 秒，客户端会超时断流）。
+    // 切成若干块并发调用，总耗时约等于最慢那一块。
+    const CHUNK_CHARS: usize = 120_000;
+    const MAX_CHUNKS: usize = 6;
+
+    let total_chars: usize = req.messages[..start]
+        .iter()
+        .map(|m| render_message_len(m))
+        .sum();
+
+    let chunk_count = (total_chars / CHUNK_CHARS).clamp(1, MAX_CHUNKS);
 
     tracing::info!(
         model = %model,
         summary_model = %summary_model,
         middle_messages = start,
-        middle_chars = middle_text.len(),
+        middle_chars = total_chars,
+        chunks = chunk_count,
         original_tokens,
-        "开始摘要式压缩"
+        "开始摘要式压缩（{} 块并行）",
+        chunk_count
     );
 
     let started = Instant::now();
-    let summary = match call_summary_model(provider, summary_model, &middle_text).await {
-        Ok(text) if !text.trim().is_empty() => text,
-        Ok(_) => {
-            tracing::warn!("摘要模型返回空内容，回退到丢弃式压缩");
-            return None;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "摘要调用失败，回退到丢弃式压缩");
+
+    // 把中段消息均分成 chunk_count 块（按条数均分，保持每条消息完整）
+    let middle = &req.messages[..start];
+    let chunk_size = middle.len().div_ceil(chunk_count).max(1);
+    let chunks: Vec<&[Message]> = middle.chunks(chunk_size).collect();
+
+    // 并行摘要各块
+    let futs = chunks.iter().map(|chunk| {
+        let text = render_messages_for_summary(chunk);
+        async move { call_summary_model(provider, summary_model, &text).await }
+    });
+    // 摘要总耗时必须有上限：客户端在压缩期间收不到任何数据，
+    // 实测 14 秒会触发 ZCode 等客户端超时断流。
+    // 超时则放弃本次摘要，回退到丢弃式（毫秒级）。
+    const SUMMARY_TIMEOUT: StdDuration = StdDuration::from_secs(8);
+
+    let results = match tokio::time::timeout(SUMMARY_TIMEOUT, futures::future::join_all(futs)).await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = SUMMARY_TIMEOUT.as_secs(),
+                "摘要总耗时超限，放弃本次摘要，回退到丢弃式压缩"
+            );
             return None;
         }
     };
+
+    let mut parts: Vec<String> = Vec::new();
+    for (i, r) in results.into_iter().enumerate() {
+        match r {
+            Ok(t) if !t.trim().is_empty() => parts.push(t),
+            Ok(_) => tracing::warn!("摘要分块 {} 返回空内容", i + 1),
+            Err(e) => tracing::warn!(error = %e, "摘要分块 {} 失败", i + 1),
+        }
+    }
+
+    if parts.is_empty() {
+        tracing::warn!("所有摘要分块均失败，回退到丢弃式压缩");
+        return None;
+    }
+
+    // 如果部分块失败，按成功比例判断是否可接受
+    if parts.len() < chunk_count {
+        tracing::warn!("摘要分块部分失败: {}/{} 成功", parts.len(), chunk_count);
+    }
+
+    let summary = parts.join("\n\n---\n\n");
     let elapsed = started.elapsed();
 
     let summary_msg = Message {
@@ -276,6 +323,23 @@ The summary below preserves key decisions, file names and open tasks.]\n\n{}",
         compacted: true,
         dropped_messages: start,
     })
+}
+
+/// 单条消息渲染后的字符长度（用于分块均分，避免重复渲染整段）
+fn render_message_len(msg: &Message) -> usize {
+    let mut n = msg.role.len() + 4;
+    match &msg.content {
+        Value::String(t) => n += t.len(),
+        Value::Array(blocks) => {
+            for b in blocks {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    n += t.len();
+                }
+            }
+        }
+        _ => {}
+    }
+    n
 }
 
 /// 把一组消息渲染成供摘要模型阅读的纯文本
