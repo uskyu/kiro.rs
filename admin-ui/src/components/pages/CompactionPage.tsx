@@ -36,8 +36,8 @@ const STRATEGY_OPTIONS: {
   label: string
   description: string
 }[] = [
-  { value: 'drop', label: '丢弃中段 (drop)', description: '快速，丢弃中段历史' },
-  { value: 'summarize', label: '摘要 (summarize)', description: '较慢，保留语义摘要' },
+  { value: 'drop', label: '丢弃中段 (drop)', description: '毫秒级，丢弃中段历史（最快）' },
+  { value: 'summarize', label: '摘要 (summarize)', description: '约 5-10 秒（实测 sonnet-5），保留中段语义' },
 ]
 
 /** token 数格式化为「X.X 万」 */

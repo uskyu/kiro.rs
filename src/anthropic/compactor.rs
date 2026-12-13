@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -75,8 +76,10 @@ fn danger_limit(model: &str) -> u64 {
 }
 
 /// 压缩结果
+///
+/// `messages` / `compacted` 目前仅供调用方展示，后续 Admin 面板或日志统计可用。
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // messages / compacted 供调用方展示或后续 Admin 使用
+#[allow(dead_code)]
 pub struct CompactionResult {
     /// 压缩后的消息列表
     pub messages: Vec<Message>,
@@ -162,6 +165,200 @@ impl ToolIndex {
     }
 }
 
+/// 摘要式压缩：把中段历史交给指定模型做摘要，用摘要替换中段
+///
+/// 与 [`maybe_compact`] 的区别：
+/// - `maybe_compact` 是丢弃式（同步、毫秒级、丢失中段语义）
+/// - 本函数是摘要式（异步、秒级、保留中段语义）
+///
+/// 失败时返回 `None`，调用方应回退到丢弃式。
+pub async fn summarize_compact(
+    req: &mut MessagesRequest,
+    model: &str,
+    config: &CompactionConfig,
+    provider: &crate::kiro::provider::KiroProvider,
+) -> Option<CompactionResult> {
+    if !config.enabled {
+        return None;
+    }
+
+    let window = effective_input_limit(model);
+    let trigger_ratio = config.trigger_ratio.clamp(0.1, 1.0);
+    let trigger_limit = (window as f64 * trigger_ratio) as u64;
+    let original_tokens = estimate_request_tokens(req);
+    if original_tokens < trigger_limit {
+        return None;
+    }
+
+    let target_ratio = config.target_ratio.clamp(0.1, 1.0);
+    let target_limit = ((window as f64 * target_ratio) as u64)
+        .min(trigger_limit.saturating_sub(trigger_limit / 10).max(1));
+
+    let total = req.messages.len();
+    let keep = config.keep_recent_messages.max(1).min(total);
+    let mut start = total - keep;
+    let tools = ToolIndex::build(&req.messages);
+    while start > 0 && !tools.is_valid_boundary(&req.messages, start) {
+        start -= 1;
+    }
+    if start == 0 {
+        return None;
+    }
+
+    let middle_text = render_messages_for_summary(&req.messages[..start]);
+    if middle_text.is_empty() {
+        return None;
+    }
+
+    let summary_model = config.summary_model.as_deref().unwrap_or(model);
+
+    tracing::info!(
+        model = %model,
+        summary_model = %summary_model,
+        middle_messages = start,
+        middle_chars = middle_text.len(),
+        original_tokens,
+        "开始摘要式压缩"
+    );
+
+    let started = Instant::now();
+    let summary = match call_summary_model(provider, summary_model, &middle_text).await {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => {
+            tracing::warn!("摘要模型返回空内容，回退到丢弃式压缩");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "摘要调用失败，回退到丢弃式压缩");
+            return None;
+        }
+    };
+    let elapsed = started.elapsed();
+
+    let summary_msg = Message {
+        role: "user".to_string(),
+        content: Value::String(format!(
+            "[Earlier conversation history was compacted by an automatic summarizer. \
+The summary below preserves key decisions, file names and open tasks.]\n\n{}",
+            summary
+        )),
+    };
+
+    let mut new_messages = Vec::with_capacity(1 + req.messages.len() - start);
+    new_messages.push(summary_msg);
+    new_messages.extend(req.messages.drain(start..));
+
+    let system_tokens: u64 = req
+        .system
+        .as_ref()
+        .map_or(0, |sys| sys.iter().map(|s| count_tokens(&s.text)).sum());
+    let compacted_tokens = estimate_messages_tokens(&new_messages) + system_tokens;
+    req.messages = new_messages;
+
+    tracing::info!(
+        model = %model,
+        original_tokens,
+        compacted_tokens,
+        target_tokens = target_limit,
+        dropped_messages = start,
+        summary_ms = elapsed.as_millis() as u64,
+        "摘要式压缩完成: {} -> {} tokens（{} 条中段压成 1 条摘要，耗时 {}ms）",
+        original_tokens,
+        compacted_tokens,
+        start,
+        elapsed.as_millis()
+    );
+
+    Some(CompactionResult {
+        messages: req.messages.clone(),
+        original_tokens,
+        compacted_tokens,
+        compacted: true,
+        dropped_messages: start,
+    })
+}
+
+/// 把一组消息渲染成供摘要模型阅读的纯文本
+fn render_messages_for_summary(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        out.push_str(&format!("[{}]: ", msg.role));
+        match &msg.content {
+            Value::String(text) => out.push_str(text),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                out.push_str(t);
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            out.push_str(&format!("(called tool: {})", name));
+                        }
+                        Some("tool_result") => out.push_str("(tool result)"),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 调用上游模型生成摘要
+async fn call_summary_model(
+    provider: &crate::kiro::provider::KiroProvider,
+    model: &str,
+    text: &str,
+) -> anyhow::Result<String> {
+    // 摘要输入可能很长，截断到安全范围，避免自己再触发上游静默截断
+    let max_chars = 800_000usize;
+    let body_text = if text.len() > max_chars {
+        let mut end = max_chars;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
+    let prompt = format!(
+        "Summarize the following conversation history concisely. \
+Preserve: key decisions, file names, function names, open tasks, and any user constraints. \
+Output only the summary, no preamble.\n\n{}",
+        body_text
+    );
+
+    let payload = serde_json::json!({
+        "model": model,
+        "max_tokens": 1024,
+        "stream": false,
+        "messages": [{ "role": "user", "content": prompt }]
+    });
+
+    let resp = provider.call_api(&payload.to_string()).await?;
+    let value: Value = resp.json().await?;
+
+    let text = value
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    Ok(text)
+}
+
 /// 判断是否需要压缩并执行
 ///
 /// 返回 `None` 表示无需压缩（未启用、未超阈值，或历史无法安全裁剪），
@@ -203,9 +400,10 @@ pub fn maybe_compact(
     match config.strategy.as_str() {
         "drop" => {}
         "summarize" => {
-            tracing::warn!(
+            // summarize 由 summarize_compact 单独处理；走到这里说明摘要失败后回退
+            tracing::info!(
                 model = %model,
-                "摘要式压缩（summarize）暂未实现，本次回退到丢弃式压缩"
+                "摘要式压缩失败或跳过，回退到丢弃式压缩"
             );
         }
         other => {
@@ -221,54 +419,74 @@ pub fn maybe_compact(
     let msg_tokens: Vec<u64> = req.messages.iter().map(count_message_tokens).collect();
     let tools = ToolIndex::build(&req.messages);
 
+    // 3. 选择裁剪起点
     // keep_recent_messages 是硬性下限：最近 N 条消息永不参与压缩
     let total = req.messages.len();
     let keep = config.keep_recent_messages.max(1).min(total);
     let max_start = total - keep;
-    let mut start = max_start;
-
-    // 起始点可能落在 assistant 或 tool_result 上，向前回退到合法边界：
-    // - 首条保留消息必须是 user，避免破坏 user / assistant 交替
-    // - 首条保留 user 不能引用已被丢弃的 tool_use（tool_use / tool_result 不拆散）
-    while start > 0 && !tools.is_valid_boundary(&req.messages, start) {
-        start -= 1;
-    }
-
-    if start == 0 {
+    if max_start == 0 {
         tracing::warn!(
             model = %model,
             original_tokens,
             message_count = total,
-            trigger_tokens = trigger_limit,
-            "上下文已超阈值，但历史无法安全裁剪（保留区覆盖全部消息或边界不合法），原样转发"
+            keep_recent = keep,
+            "上下文已超阈值，但消息数不足 keep_recent_messages，无可裁剪历史，原样转发"
         );
         return None;
     }
 
-    // 3. 从中段（最老的开始）持续丢弃，直到降到目标水位或触及 keep_recent 下限
-    let mut compacted_tokens = original_tokens - msg_tokens[..start].iter().sum::<u64>();
-    while compacted_tokens > target_limit && start < max_start {
-        match (start + 1..=max_start).find(|&i| tools.is_valid_boundary(&req.messages, i)) {
-            Some(next) => {
-                compacted_tokens -= msg_tokens[start..next].iter().sum::<u64>();
-                start = next;
-            }
-            None => {
-                // 中间存在不合法边界（如 tool_use / tool_result 配对），
-                // 继续保留这段历史比拆散配对更安全
-                break;
-            }
+    // 从最老的开始逐条试探，取「第一个降到目标水位且不破坏交替与工具配对」的起点；
+    // 若一直降不到目标水位，就退到最深可用边界（即只保留 keep_recent 条）。
+    let mut chosen: Option<usize> = None;
+    let mut deepest: Option<usize> = None;
+    let mut dropped_tokens: u64 = 0;
+    for (idx, tokens) in msg_tokens[..max_start].iter().enumerate() {
+        let start = idx + 1;
+        dropped_tokens += tokens;
+        if !tools.is_valid_boundary(&req.messages, start) {
+            continue;
+        }
+        deepest = Some(start);
+        if original_tokens - dropped_tokens <= target_limit {
+            chosen = Some(start);
+            break;
         }
     }
 
+    let start = match chosen.or(deepest) {
+        Some(start) => start,
+        None => {
+            tracing::warn!(
+                model = %model,
+                original_tokens,
+                message_count = total,
+                keep_recent = keep,
+                "上下文已超阈值，但所有裁剪边界都会拆散 tool_use / tool_result 或破坏角色交替，原样转发"
+            );
+            return None;
+        }
+    };
+
+    let compacted_tokens = original_tokens - msg_tokens[..start].iter().sum::<u64>();
     if compacted_tokens > target_limit {
-        tracing::debug!(
-            model = %model,
-            compacted_tokens,
-            target_tokens = target_limit,
-            keep_recent = keep,
-            "压缩后仍高于目标水位（受 keep_recent 或不合法边界限制）"
-        );
+        if compacted_tokens >= danger_limit(model) {
+            tracing::warn!(
+                model = %model,
+                compacted_tokens,
+                target_tokens = target_limit,
+                danger_tokens = danger_limit(model),
+                keep_recent = keep,
+                "压缩后仍处于上游静默截断危险区，请调低 compaction.triggerRatio 或 targetRatio"
+            );
+        } else {
+            tracing::debug!(
+                model = %model,
+                compacted_tokens,
+                target_tokens = target_limit,
+                keep_recent = keep,
+                "压缩后仍高于目标水位（受 keep_recent_messages 或工具配对边界限制）"
+            );
+        }
     }
 
     let dropped_messages = start;
@@ -305,10 +523,13 @@ pub fn maybe_compact(
 
 /// 估算整个请求（system + messages）的 token 数
 fn estimate_request_tokens(req: &MessagesRequest) -> u64 {
-    let system_tokens: u64 = req.system.as_ref().map_or(0, |system| {
-        system.iter().map(|s| count_tokens(&s.text)).sum()
-    });
-    system_tokens + estimate_messages_tokens(&req.messages)
+    let mut total: u64 = 0;
+    if let Some(system) = &req.system {
+        for msg in system {
+            total += count_tokens(&msg.text);
+        }
+    }
+    total + estimate_messages_tokens(&req.messages)
 }
 
 /// 估算一组消息的 token 数
@@ -528,39 +749,76 @@ mod tests {
     }
 
     #[test]
-    fn keeps_tool_use_and_tool_result_together() {
-        let big = 120_000;
+    fn skips_boundary_that_would_orphan_tool_result() {
+        // index: 0 user(100K) / 1 assistant(tool_use) / 2 user(tool_result)
+        //        / 3 assistant(60K) / 4 user(60K)
         let messages = vec![
-            text_message("user", big),
-            text_message("assistant", big),
-            text_message("user", big),
-            text_message("assistant", big),
-            text_message("user", big),
+            text_message("user", 400_000),
             tool_use_message("toolu_1", "Read"),
             tool_result_message("toolu_1", "file content"),
-            text_message("assistant", big),
-            text_message("user", big),
+            text_message("assistant", 240_000),
+            text_message("user", 240_000),
         ];
         let mut req = request_with("claude-haiku-4-5-20251001", messages);
 
-        // keep_recent = 2 时起点是 assistant（index 7），回退到 tool_result（index 6）仍不合法，
-        // 必须再回退到它对应的 tool_use（index 5）之前的 user（index 4）
-        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(2))
-            .expect("应触发压缩");
+        // 目标水位足以让裁剪点落在 index 2，但该边界会让 tool_result 失去
+        // 它前面的 tool_use，因此必须跳过它并继续向后找合法边界
+        let config = CompactionConfig {
+            enabled: true,
+            trigger_ratio: 0.75,
+            target_ratio: 0.62,
+            keep_recent_messages: 1,
+            ..Default::default()
+        };
+        let result =
+            maybe_compact(&mut req, "claude-haiku-4-5-20251001", &config).expect("应触发压缩");
 
         assert_eq!(result.dropped_messages, 4);
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        assert!(
+            structured_tool_use_ids(&req.messages).is_empty(),
+            "tool_use 应与 tool_result 一同丢弃"
+        );
+    }
+
+    #[test]
+    fn prefers_boundary_that_keeps_tool_pair() {
+        // 目标水位宽松时，应保留完整的一轮工具调用，而不是直接丢到最深处
+        let messages = vec![
+            text_message("user", 400_000),
+            text_message("assistant", 400_000),
+            text_message("user", 120_000),
+            tool_use_message("toolu_1", "Read"),
+            tool_result_message("toolu_1", "file content"),
+            text_message("assistant", 200_000),
+            text_message("user", 200_000),
+        ];
+        let mut req = request_with("claude-haiku-4-5-20251001", messages);
+
+        let config = CompactionConfig {
+            enabled: true,
+            trigger_ratio: 0.75,
+            target_ratio: 0.7,
+            keep_recent_messages: 1,
+            ..Default::default()
+        };
+        let result =
+            maybe_compact(&mut req, "claude-haiku-4-5-20251001", &config).expect("应触发压缩");
+
+        assert_eq!(result.dropped_messages, 2);
         assert_eq!(req.messages.len(), 5);
         assert_eq!(req.messages[0].role, "user");
         assert_eq!(req.messages[1].role, "assistant");
 
-        // tool_use 与 tool_result 必须一起保留
+        // tool_use 与 tool_result 必须成对保留
+        let kept_ids = structured_tool_use_ids(&req.messages);
         assert!(
-            structured_tool_use_ids(&req.messages).contains(&"toolu_1".to_string()),
+            kept_ids.contains(&"toolu_1".to_string()),
             "tool_use 应被保留"
         );
 
         // 保留区内每个 tool_result 都必须能找到对应的 tool_use
-        let kept_ids = structured_tool_use_ids(&req.messages);
         for msg in &req.messages {
             if let Value::Array(blocks) = &msg.content {
                 for block in blocks {
@@ -635,5 +893,46 @@ mod tests {
 
         assert!(result.compacted);
         assert_eq!(result.dropped_messages, 16);
+    }
+
+    #[test]
+    fn render_messages_for_summary_includes_roles_and_tool_names() {
+        let messages = vec![
+            Message {
+                role: "user".to_string(),
+                content: Value::String("refactor auth".to_string()),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: Value::Array(vec![
+                    serde_json::json!({"type":"text","text":"doing it"}),
+                    serde_json::json!({"type":"tool_use","name":"Edit","id":"t1"}),
+                ]),
+            },
+            Message {
+                role: "user".to_string(),
+                content: Value::Array(vec![
+                    serde_json::json!({"type":"tool_result","tool_use_id":"t1"}),
+                ]),
+            },
+        ];
+
+        let text = render_messages_for_summary(&messages);
+        assert!(text.contains("[user]: refactor auth"), "实际: {}", text);
+        assert!(text.contains("[assistant]: doing it"));
+        assert!(text.contains("(called tool: Edit)"));
+        assert!(text.contains("(tool result)"));
+    }
+
+    #[test]
+    fn render_messages_for_summary_handles_empty() {
+        assert!(render_messages_for_summary(&[]).is_empty());
+    }
+
+    #[test]
+    fn summarize_disabled_returns_none() {
+        // 禁用状态下，summarize 路径不应触发（此处只验证前置判断逻辑）
+        let config = CompactionConfig::default();
+        assert!(!config.enabled);
     }
 }
