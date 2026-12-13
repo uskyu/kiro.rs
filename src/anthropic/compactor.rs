@@ -310,12 +310,17 @@ fn render_messages_for_summary(messages: &[Message]) -> String {
 }
 
 /// 调用上游模型生成摘要
+///
+/// 注意：`provider.call_api` 期望的是 **Kiro 格式**的请求体，不是 Anthropic 格式。
+/// 正常请求路径是 `handlers → converter（Anthropic→Kiro）→ provider.call_api`，
+/// 这里必须同样先经过 `convert_request`，否则上游返回
+/// `400 Improperly formed request`。
 async fn call_summary_model(
     provider: &crate::kiro::provider::KiroProvider,
     model: &str,
     text: &str,
 ) -> anyhow::Result<String> {
-    // 摘要输入可能很长，截断到安全范围，避免自己再触发上游静默截断
+    // 摘要输入可能很长，截断到安全范围，避免自身再触发上游静默截断
     let max_chars = 800_000usize;
     let body_text = if text.len() > max_chars {
         let mut end = max_chars;
@@ -334,14 +339,30 @@ Output only the summary, no preamble.\n\n{}",
         body_text
     );
 
-    let payload = serde_json::json!({
-        "model": model,
-        "max_tokens": 1024,
-        "stream": false,
-        "messages": [{ "role": "user", "content": prompt }]
-    });
+    // 构造 Anthropic 格式请求，再转成 Kiro 格式
+    let summary_req = MessagesRequest {
+        model: model.to_string(),
+        max_tokens: 1024,
+        messages: vec![Message {
+            role: "user".to_string(),
+            content: Value::String(prompt),
+        }],
+        stream: false,
+        system: None,
+        tools: None,
+        tool_choice: None,
+        thinking: None,
+        output_config: None,
+        metadata: None,
+    };
 
-    let resp = provider.call_api(&payload.to_string()).await?;
+    let conversion = super::converter::convert_request(&summary_req)
+        .map_err(|e| anyhow::anyhow!("摘要请求转换失败: {:?}", e))?;
+
+    let kiro_body = serde_json::to_string(&conversion.conversation_state)
+        .map_err(|e| anyhow::anyhow!("摘要请求序列化失败: {}", e))?;
+
+    let resp = provider.call_api(&kiro_body).await?;
     let value: Value = resp.json().await?;
 
     let text = value
