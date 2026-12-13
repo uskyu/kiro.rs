@@ -370,19 +370,29 @@ Output only the summary, no preamble.\n\n{}",
         .map_err(|e| anyhow::anyhow!("摘要请求序列化失败: {}", e))?;
 
     let resp = provider.call_api(&kiro_body).await?;
-    let value: Value = resp.json().await?;
 
-    let text = value
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    // Kiro 的 generateAssistantResponse 返回 AWS EventStream 二进制流，不是 JSON。
+    // 必须用 EventStreamDecoder 逐帧解码后取 AssistantResponse 文本
+    // （参考 handlers.rs 非流式解析路径）。
+    let body_bytes = resp.bytes().await?;
+    let mut decoder = crate::kiro::parser::decoder::EventStreamDecoder::new();
+    if let Err(e) = decoder.feed(&body_bytes) {
+        tracing::warn!("摘要响应缓冲区异常: {}", e);
+    }
+
+    let mut text = String::new();
+    for result in decoder.decode_iter() {
+        match result {
+            Ok(frame) => {
+                if let Ok(crate::kiro::model::events::Event::AssistantResponse(r)) =
+                    crate::kiro::model::events::Event::from_frame(frame)
+                {
+                    text.push_str(&r.content);
+                }
+            }
+            Err(e) => tracing::debug!("摘要响应帧解码失败: {}", e),
+        }
+    }
 
     Ok(text)
 }
