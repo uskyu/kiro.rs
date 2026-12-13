@@ -166,6 +166,80 @@ fn map_provider_error(err: Error) -> Response {
         .into_response()
 }
 
+/// 诊断：记录请求的消息结构（角色序列 + 内容首尾片段）
+///
+/// 用于定位「第二句话就出问题」这类客户端/中间层问题：
+/// 能直接看出消息条数与角色序列是否与客户端预期一致，
+/// 以及是否出现末尾 assistant（prefill）被丢弃的场景。
+fn log_request_shape(payload: &MessagesRequest, tag: &str) {
+    let roles: String = payload
+        .messages
+        .iter()
+        .take(60)
+        .map(|m| match m.role.as_str() {
+            "user" => 'u',
+            "assistant" => 'a',
+            other => other.chars().next().unwrap_or('?'),
+        })
+        .collect();
+
+    let total = payload.messages.len();
+    let truncated = total > 60;
+
+    // 首尾消息的内容摘要（各取 60 字符，用于识别 prefill / tool_result 等结构）
+    let first = payload
+        .messages
+        .first()
+        .map(|m| content_preview(&m.content))
+        .unwrap_or_default();
+    let last = payload
+        .messages
+        .last()
+        .map(|m| content_preview(&m.content))
+        .unwrap_or_default();
+
+    tracing::info!(
+        tag = %tag,
+        total,
+        stream = payload.stream,
+        max_tokens = payload.max_tokens,
+        system_chars = payload.system.as_ref().map_or(0, |s| s.iter().map(|x| x.text.len()).sum::<usize>()),
+        tools = payload.tools.as_ref().map_or(0, |t| t.len()),
+        roles = %format!("{}{}", roles, if truncated { "..." } else { "" }),
+        first = %first,
+        last = %last,
+        "请求结构"
+    );
+}
+
+/// 取消息内容的简短预览（字符串取前 N 字符；数组块则拼接类型标记）
+fn content_preview(content: &serde_json::Value) -> String {
+    const MAX: usize = 60;
+    let raw = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .map(|b| {
+                let t = b.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                match t {
+                    "text" => b
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(30)
+                        .collect::<String>(),
+                    other => format!("[{}]", other),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_string(),
+    };
+    let cleaned: String = raw.chars().take(MAX).collect();
+    cleaned.replace('\n', " ")
+}
+
 /// 应用上下文自动压缩
 ///
 /// 按 `strategy` 分流：
@@ -563,6 +637,8 @@ pub async fn post_messages(
     //
     // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
     // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    log_request_shape(&payload, "v1");
+    log_request_shape(&payload, "cc");
     apply_compaction(&mut payload, &provider).await;
 
     // 检查是否为 WebSearch 请求
