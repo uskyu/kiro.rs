@@ -17,12 +17,28 @@ use super::error::AdminServiceError;
 use super::types::{
     AddCredentialRequest, AddCredentialResponse, BalanceResponse, CacheSimulationResponse,
     CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
-    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetLoadBalancingModeRequest,
-    SetModelSystemPromptsRequest, SetSystemPromptRequest, SystemPromptResponse,
+    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetConcurrencyRequest,
+    SetLoadBalancingModeRequest, SetModelSystemPromptsRequest, SetSystemPromptRequest,
+    SystemPromptResponse,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
 const BALANCE_CACHE_TTL_SECS: i64 = 300;
+
+/// 凭据并发上限的合法范围
+const MIN_MAX_CONCURRENCY: u32 = 1;
+const MAX_MAX_CONCURRENCY: u32 = 1000;
+
+/// 校验凭据并发上限是否在合法范围内
+fn validate_max_concurrency(max_concurrency: u32) -> Result<(), AdminServiceError> {
+    if !(MIN_MAX_CONCURRENCY..=MAX_MAX_CONCURRENCY).contains(&max_concurrency) {
+        return Err(AdminServiceError::InvalidCredential(format!(
+            "max_concurrency 必须在 {} 到 {} 之间",
+            MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY
+        )));
+    }
+    Ok(())
+}
 
 /// 缓存的余额条目（含时间戳）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +124,9 @@ impl AdminService {
                 endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
                 freeze_remaining_secs: entry.freeze_remaining_secs,
                 freeze_count: entry.freeze_count,
+                max_concurrency: entry.max_concurrency,
+                in_flight: entry.in_flight,
+                cooldown_remaining_secs: entry.cooldown_remaining_secs,
             })
             .collect();
 
@@ -144,6 +163,40 @@ impl AdminService {
         self.token_manager
             .set_priority(id, priority)
             .map_err(|e| self.classify_error(e, id))
+    }
+
+    /// 批量设置凭据并发上限
+    ///
+    /// 返回实际更新的凭据数量；并发上限必须在 1..=1000 之间。
+    pub fn set_max_concurrency_for(
+        &self,
+        req: SetConcurrencyRequest,
+    ) -> Result<usize, AdminServiceError> {
+        validate_max_concurrency(req.max_concurrency)?;
+
+        // 先校验再写入，避免部分凭据被更新后才发现参数非法
+        let updated = self
+            .token_manager
+            .set_max_concurrency_for(&req.ids, req.max_concurrency);
+        Ok(updated)
+    }
+
+    /// 设置单个凭据并发上限
+    pub fn set_credential_max_concurrency(
+        &self,
+        id: u64,
+        max_concurrency: u32,
+    ) -> Result<(), AdminServiceError> {
+        validate_max_concurrency(max_concurrency)?;
+
+        if self
+            .token_manager
+            .set_credential_max_concurrency(id, max_concurrency)
+        {
+            Ok(())
+        } else {
+            Err(AdminServiceError::NotFound { id })
+        }
     }
 
     /// 重置失败计数并重新启用
@@ -300,6 +353,12 @@ impl AdminService {
         id: u64,
         req: super::types::UpdateCredentialRequest,
     ) -> Result<(), AdminServiceError> {
+        // 并发上限单独处理：先取出并校验，避免其他字段已写入后才发现参数非法
+        let max_concurrency = req.max_concurrency;
+        if let Some(limit) = max_concurrency {
+            validate_max_concurrency(limit)?;
+        }
+
         self.token_manager
             .update_credential(
                 id,
@@ -311,7 +370,14 @@ impl AdminService {
                 req.api_region,
                 req.machine_id,
             )
-            .map_err(|e| self.classify_error(e, id))
+            .map_err(|e| self.classify_error(e, id))?;
+
+        // 并发上限由 token_manager 的专用方法写入
+        if let Some(max_concurrency) = max_concurrency {
+            self.set_credential_max_concurrency(id, max_concurrency)?;
+        }
+
+        Ok(())
     }
 
     /// 批量导出凭据原始信息
@@ -331,10 +397,10 @@ impl AdminService {
         &self,
         req: SetLoadBalancingModeRequest,
     ) -> Result<LoadBalancingModeResponse, AdminServiceError> {
-        // 验证模式值
-        if req.mode != "priority" && req.mode != "balanced" {
+        // 验证模式值（实际调度逻辑与最终校验由 token_manager 负责）
+        if req.mode != "priority" && req.mode != "balanced" && req.mode != "sub" {
             return Err(AdminServiceError::InvalidCredential(
-                "mode 必须是 'priority' 或 'balanced'".to_string(),
+                "mode 必须是 'priority'、'balanced' 或 'sub'".to_string(),
             ));
         }
 
@@ -772,6 +838,32 @@ impl AdminService {
             AdminServiceError::InvalidCredential(msg)
         } else {
             AdminServiceError::InternalError(msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合法边界（1 和 1000）应通过校验
+    #[test]
+    fn test_validate_max_concurrency_accepts_boundaries() {
+        assert!(validate_max_concurrency(1).is_ok());
+        assert!(validate_max_concurrency(1000).is_ok());
+        assert!(validate_max_concurrency(25).is_ok());
+    }
+
+    /// 非法边界（0 和 1001）应被拒绝，且为 InvalidCredential（HTTP 400）
+    #[test]
+    fn test_validate_max_concurrency_rejects_out_of_range() {
+        for invalid in [0u32, 1001, 5000, u32::MAX] {
+            match validate_max_concurrency(invalid) {
+                Err(AdminServiceError::InvalidCredential(msg)) => {
+                    assert!(msg.contains("max_concurrency"))
+                }
+                other => panic!("期望 InvalidCredential，实际: {:?}", other),
+            }
         }
     }
 }

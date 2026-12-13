@@ -29,6 +29,12 @@ export interface CredentialStatusItem {
   endpoint: string
   freezeRemainingSecs: number
   freezeCount: number
+  /** 该凭据最大并发数 */
+  maxConcurrency: number
+  /** 当前在途请求数 */
+  inFlight: number
+  /** 429 冷却剩余秒数（0 = 未冷却） */
+  cooldownRemainingSecs: number
 }
 
 // 余额响应
@@ -63,6 +69,15 @@ export interface SetDisabledRequest {
 
 export interface SetPriorityRequest {
   priority: number
+}
+
+// 负载均衡模式
+export type LoadBalancingMode = 'priority' | 'balanced' | 'sub'
+
+// 批量设置并发上限请求
+export interface SetConcurrencyRequest {
+  ids: number[]
+  maxConcurrency: number
 }
 
 export interface SystemPromptResponse {
@@ -175,4 +190,5 @@ export interface UpdateCredentialRequest {
   authRegion?: string | null
   apiRegion?: string | null
   machineId?: string | null
+  maxConcurrency?: number
 }

@@ -10,8 +10,9 @@ use super::{
     middleware::AdminState,
     types::{
         AddCredentialRequest, ExportCredentialsRequest, SetCacheSimulationRequest,
-        SetDisabledRequest, SetLoadBalancingModeRequest, SetModelSystemPromptsRequest,
-        SetPriorityRequest, SetSystemPromptRequest, SuccessResponse, UpdateCredentialRequest,
+        SetConcurrencyRequest, SetDisabledRequest, SetLoadBalancingModeRequest,
+        SetModelSystemPromptsRequest, SetPriorityRequest, SetSystemPromptRequest, SuccessResponse,
+        UpdateCredentialRequest,
     },
 };
 
@@ -51,6 +52,34 @@ pub async fn set_credential_priority(
             id, payload.priority
         )))
         .into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// PUT /api/admin/credentials/concurrency
+/// 批量设置凭据并发上限
+pub async fn set_credentials_concurrency(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetConcurrencyRequest>,
+) -> impl IntoResponse {
+    let requested = payload.ids.len();
+    let max_concurrency = payload.max_concurrency;
+    match state.service.set_max_concurrency_for(payload) {
+        Ok(updated) => {
+            if updated < requested {
+                // 部分 ID 不存在时仍然返回成功，但记录实际更新数量
+                tracing::warn!(
+                    "批量设置并发上限：请求 {} 个凭据，实际更新 {} 个",
+                    requested,
+                    updated
+                );
+            }
+            Json(SuccessResponse::new(format!(
+                "已为 {} 个凭据设置并发上限 {}",
+                updated, max_concurrency
+            )))
+            .into_response()
+        }
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
 }

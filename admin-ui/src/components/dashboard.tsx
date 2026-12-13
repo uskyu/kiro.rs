@@ -1,11 +1,18 @@
 import { useState, useEffect, useRef } from 'react'
-import { RefreshCw, LogOut, Moon, Sun, Server, Plus, Upload, FileUp, Trash2, RotateCcw, CheckCircle2, Save } from 'lucide-react'
+import { RefreshCw, LogOut, Moon, Sun, Server, Plus, Upload, FileUp, Trash2, RotateCcw, CheckCircle2, Save, Check, ChevronDown, Gauge } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { storage } from '@/lib/storage'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from '@/components/ui/dropdown-menu'
 import { CredentialCard } from '@/components/credential-card'
 import { BalanceDialog } from '@/components/balance-dialog'
 import { AddCredentialDialog } from '@/components/add-credential-dialog'
@@ -16,10 +23,27 @@ import { CacheSimulationPanel } from '@/components/cache-simulation-panel'
 import { ModelPromptsPanel } from '@/components/model-prompts-panel'
 import { FreezeConfigPanel } from '@/components/freeze-config-panel'
 import { EditCredentialDialog } from '@/components/edit-credential-dialog'
-import { useCredentials, useDeleteCredential, useResetFailure, useLoadBalancingMode, useSetLoadBalancingMode, useSystemPrompt, useSetSystemPrompt, useStats } from '@/hooks/use-credentials'
+import { useCredentials, useDeleteCredential, useResetFailure, useLoadBalancingMode, useSetLoadBalancingMode, useSystemPrompt, useSetSystemPrompt, useStats, useSetBulkConcurrency } from '@/hooks/use-credentials'
 import { getCredentialBalance, forceRefreshToken } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
-import type { BalanceResponse } from '@/types/api'
+import type { BalanceResponse, LoadBalancingMode } from '@/types/api'
+
+// 负载均衡模式选项
+const LOAD_BALANCING_MODES: {
+  value: LoadBalancingMode
+  label: string
+  buttonLabel: string
+  description: string
+}[] = [
+  { value: 'priority', label: '优先级', buttonLabel: '优先级模式', description: '按优先级数字，越小越先' },
+  { value: 'balanced', label: '均衡', buttonLabel: '均衡模式', description: '按累计成功次数' },
+  {
+    value: 'sub',
+    label: '智能调度（按并发负载，推荐）',
+    buttonLabel: '智能调度',
+    description: '按每个账号的并发负载分配请求，并自动避开被限流的账号',
+  },
+]
 
 interface DashboardProps {
   onLogout: () => void
@@ -63,7 +87,12 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const { data: systemPromptData, isLoading: isLoadingSystemPrompt } = useSystemPrompt()
   const { mutate: saveSystemPrompt, isPending: isSavingSystemPrompt } = useSetSystemPrompt()
   const { data: statsData } = useStats()
+  const { mutate: setBulkConcurrency, isPending: isSettingBulkConcurrency } = useSetBulkConcurrency()
   const [systemPromptDraft, setSystemPromptDraft] = useState('')
+  const [bulkConcurrencyDraft, setBulkConcurrencyDraft] = useState('25')
+
+  const currentMode: LoadBalancingMode = loadBalancingData?.mode || 'priority'
+  const currentModeOption = LOAD_BALANCING_MODES.find((item) => item.value === currentMode)
 
   // 计算分页
   const totalPages = Math.ceil((data?.credentials.length || 0) / itemsPerPage)
@@ -577,19 +606,41 @@ export function Dashboard({ onLogout }: DashboardProps) {
   }
 
   // 切换负载均衡模式
-  const handleToggleLoadBalancing = () => {
-    const currentMode = loadBalancingData?.mode || 'priority'
-    const newMode = currentMode === 'priority' ? 'balanced' : 'priority'
+  const handleChangeLoadBalancing = (mode: LoadBalancingMode) => {
+    if (mode === currentMode) return
 
-    setLoadBalancingMode(newMode, {
+    setLoadBalancingMode(mode, {
       onSuccess: () => {
-        const modeName = newMode === 'priority' ? '优先级模式' : '均衡负载模式'
-        toast.success(`已切换到${modeName}`)
+        const option = LOAD_BALANCING_MODES.find((item) => item.value === mode)
+        toast.success(`已切换到${option?.buttonLabel || mode}`)
       },
       onError: (error) => {
         toast.error(`切换失败: ${extractErrorMessage(error)}`)
       }
     })
+  }
+
+  // 批量设置并发上限
+  const handleApplyBulkConcurrency = () => {
+    const value = parseInt(bulkConcurrencyDraft, 10)
+    if (isNaN(value) || value <= 0) {
+      toast.error('并发上限必须是正整数')
+      return
+    }
+
+    const ids = data?.credentials.map((credential) => credential.id) || []
+    if (ids.length === 0) {
+      toast.error('没有可设置的凭据')
+      return
+    }
+
+    setBulkConcurrency(
+      { ids, maxConcurrency: value },
+      {
+        onSuccess: (res) => toast.success(res.message || `已将 ${ids.length} 个凭据的并发上限设为 ${value}`),
+        onError: (error) => toast.error(`设置失败: ${extractErrorMessage(error)}`),
+      }
+    )
   }
 
   const handleSaveSystemPrompt = () => {
@@ -642,15 +693,36 @@ export function Dashboard({ onLogout }: DashboardProps) {
             <span className="font-semibold">Kiro Admin</span>
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleToggleLoadBalancing}
-              disabled={isLoadingMode || isSettingMode}
-              title="切换负载均衡模式"
-            >
-              {isLoadingMode ? '加载中...' : (loadBalancingData?.mode === 'priority' ? '优先级模式' : '均衡负载')}
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={isLoadingMode || isSettingMode}
+                  title="切换负载均衡模式"
+                >
+                  {isLoadingMode ? '加载中...' : (currentModeOption?.buttonLabel || currentMode)}
+                  <ChevronDown className="h-4 w-4 ml-1" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-80">
+                {LOAD_BALANCING_MODES.map((option) => (
+                  <DropdownMenuItem
+                    key={option.value}
+                    onSelect={() => handleChangeLoadBalancing(option.value)}
+                    className="flex items-start gap-2 py-2"
+                  >
+                    <span className="mt-0.5 h-4 w-4 shrink-0">
+                      {option.value === currentMode && <Check className="h-4 w-4 text-primary" />}
+                    </span>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium">{option.label}</span>
+                      <span className="text-xs text-muted-foreground">{option.description}</span>
+                    </div>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button variant="ghost" size="icon" onClick={toggleDarkMode}>
               {darkMode ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
             </Button>
@@ -873,6 +945,31 @@ export function Dashboard({ onLogout }: DashboardProps) {
               </Button>
             </div>
           </div>
+          {data?.credentials && data.credentials.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2">
+              <Gauge className="h-4 w-4 text-muted-foreground" />
+              <span className="text-sm text-muted-foreground">设置并发上限</span>
+              <Input
+                type="number"
+                min="1"
+                value={bulkConcurrencyDraft}
+                onChange={(e) => setBulkConcurrencyDraft(e.target.value)}
+                className="h-8 w-20"
+                disabled={isSettingBulkConcurrency}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={handleApplyBulkConcurrency}
+                disabled={isSettingBulkConcurrency}
+              >
+                {isSettingBulkConcurrency ? '应用中...' : '应用到全部凭据'}
+              </Button>
+              <span className="text-xs text-muted-foreground">
+                共 {data.credentials.length} 个凭据
+              </span>
+            </div>
+          )}
           {data?.credentials.length === 0 ? (
             <Card>
               <CardContent className="py-8 text-center text-muted-foreground">

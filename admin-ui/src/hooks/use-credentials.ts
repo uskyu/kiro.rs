@@ -20,8 +20,9 @@ import {
   getFreezeConfig,
   setFreezeConfig,
   updateCredential,
+  setBulkConcurrency,
 } from '@/api/credentials'
-import type { AddCredentialRequest, SetCacheSimulationRequest, SetFreezeConfigRequest, UpdateCredentialRequest } from '@/types/api'
+import type { AddCredentialRequest, SetCacheSimulationRequest, SetConcurrencyRequest, SetFreezeConfigRequest, UpdateCredentialRequest } from '@/types/api'
 
 // 查询凭据列表
 export function useCredentials() {
@@ -215,6 +216,17 @@ export function useUpdateCredential() {
   return useMutation({
     mutationFn: ({ id, data }: { id: number; data: UpdateCredentialRequest }) =>
       updateCredential(id, data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
+    },
+  })
+}
+
+// 批量设置并发上限
+export function useSetBulkConcurrency() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (req: SetConcurrencyRequest) => setBulkConcurrency(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },

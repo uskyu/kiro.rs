@@ -53,6 +53,54 @@ pub struct KiroProvider {
     default_endpoint: String,
 }
 
+/// 解析 `Retry-After` 头，支持秒数与 HTTP-date 两种形式
+///
+/// 无法解析或缺失时返回 `None`，由调用方使用默认兜底时长。
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    // 纯数字：按秒解释
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(600)));
+    }
+
+    // HTTP-date：换算成相对当前时间的秒数
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let now = chrono::Utc::now();
+        let secs = (dt.with_timezone(&chrono::Utc) - now).num_seconds();
+        if secs > 0 {
+            return Some(Duration::from_secs((secs as u64).min(600)));
+        }
+    }
+
+    None
+}
+
+/// 在途槽位守卫
+///
+/// 持有期间该凭据的 `in_flight` 计数 +1，`Drop` 时自动归还。
+/// 这样无论请求从哪条路径退出（成功、4xx、bail、panic 展开），槽位都不会泄漏。
+struct InFlightGuard {
+    manager: std::sync::Arc<MultiTokenManager>,
+    id: u64,
+}
+
+impl InFlightGuard {
+    fn new(manager: std::sync::Arc<MultiTokenManager>, id: u64) -> Self {
+        manager.acquire_in_flight(id);
+        Self { manager, id }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.manager.release_in_flight(self.id);
+    }
+}
+
 impl KiroProvider {
     /// 创建带代理配置和端点注册表的 KiroProvider 实例
     ///
@@ -146,6 +194,8 @@ impl KiroProvider {
                     continue;
                 }
             };
+            // 占住在途槽位，离开本轮循环作用域时自动归还
+            let _slot = InFlightGuard::new(self.token_manager.clone(), ctx.id);
 
             let config = self.token_manager.config();
             let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
@@ -309,6 +359,8 @@ impl KiroProvider {
                     continue;
                 }
             };
+            // 占住在途槽位，离开本轮循环作用域时自动归还
+            let _slot = InFlightGuard::new(self.token_manager.clone(), ctx.id);
 
             let config = self.token_manager.config();
             let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
@@ -367,7 +419,13 @@ impl KiroProvider {
                 return Ok(response);
             }
 
-            // 失败响应：读取 body 用于日志/错误信息
+            // 失败响应：先取 Retry-After（body 读取会消费 response），
+            // 再读取 body 用于日志/错误信息
+            let retry_after_header = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = response.text().await.unwrap_or_default();
 
             // 402 Payment Required 且额度用尽：禁用凭据并故障转移
@@ -449,25 +507,50 @@ impl KiroProvider {
                 continue;
             }
 
-            // 429/408/5xx - 瞬态上游错误：重试但不禁用或切换凭据
-            // （避免 429 high traffic / 502 high load 等瞬态错误把所有凭据锁死）
+            // 429/408/5xx - 瞬态上游错误
+            //
+            // 429 是账号级限流：标记该凭据冷却后**换一个凭据**，而不是原地重试。
+            // 原地重试会连续打同一个已被限流的账号（实测 0.8 秒内打 9 次仍全部 429），
+            // 既拿不到结果又把 QPS 顶上去了。
+            //
+            // 408 / 5xx 是链路或上游过载，换号同样有效，但不惩罚账号。
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
-                tracing::warn!(
-                    "API 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
-                    attempt + 1,
-                    max_retries,
-                    status,
-                    body
-                );
+                let is_rate_limited = status.as_u16() == 429;
+
+                if is_rate_limited {
+                    let retry_after = parse_retry_after(retry_after_header.as_deref());
+                    tracing::warn!(
+                        "API 请求失败（上游限流，标记凭据 #{} 冷却后换号，尝试 {}/{}）: {} {}",
+                        ctx.id,
+                        attempt + 1,
+                        max_retries,
+                        status,
+                        body
+                    );
+                    self.token_manager.mark_rate_limited(ctx.id, retry_after);
+                    // 冷却期内本凭据不会再次被选中，短延迟后直接进入下一轮
+                    if attempt + 1 < max_retries {
+                        sleep(Self::retry_delay(attempt).min(Duration::from_millis(500))).await;
+                    }
+                } else {
+                    tracing::warn!(
+                        "API 请求失败（上游瞬态错误，换号，尝试 {}/{}）: {} {}",
+                        attempt + 1,
+                        max_retries,
+                        status,
+                        body
+                    );
+                    if attempt + 1 < max_retries {
+                        sleep(Self::retry_delay(attempt)).await;
+                    }
+                }
+
                 last_error = Some(anyhow::anyhow!(
                     "{} API 请求失败: {} {}",
                     api_type,
                     status,
                     body
                 ));
-                if attempt + 1 < max_retries {
-                    sleep(Self::retry_delay(attempt)).await;
-                }
                 continue;
             }
 
