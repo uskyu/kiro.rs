@@ -9,8 +9,9 @@ import { useCompaction, useSetCompaction } from '@/hooks/use-credentials'
 import { extractErrorMessage } from '@/lib/utils'
 import type { CompactionConfigResponse, CompactionStrategy } from '@/types/api'
 
-// 参考窗口：5 / 5.5 系列模型均为 1M 上下文
-const MODEL_WINDOW_TOKENS = 1_000_000
+// 参考窗口：后端按实测可用上限估算（非 haiku 模型 550K，标称 1M 不可靠），
+// 与实际压缩行为保持一致，避免界面数值误导。
+const MODEL_WINDOW_TOKENS = 550_000
 
 // 摘要模型可选项（不含 haiku：窗口仅 200K，压不了大对话）
 const SUMMARY_MODELS: { value: string | null; label: string }[] = [
@@ -235,7 +236,7 @@ export function CompactionPage() {
 
             {/* 换算提示 */}
             <div className="rounded-md border bg-muted/30 px-4 py-3 text-sm">
-              当前模型窗口 {formatWan(MODEL_WINDOW_TOKENS)} 万 token，达到{' '}
+              当前模型窗口 {formatWan(MODEL_WINDOW_TOKENS)} 万 token（按实测可用上限估算），达到{' '}
               <span className="font-mono font-medium text-blue-600">{formatWan(triggerTokens)} 万</span>{' '}
               token 时压缩，压到{' '}
               <span className="font-mono font-medium text-green-600">{formatWan(targetTokens)} 万</span>{' '}
@@ -327,7 +328,7 @@ export function CompactionPage() {
               </select>
               <p className="text-xs text-muted-foreground">
                 {form.strategy === 'summarize'
-                  ? '用于生成历史摘要的模型。仅列出 1M 窗口模型（haiku 仅 200K，压不了大对话）。'
+                  ? '用于生成历史摘要的模型。仅列出大窗口模型（haiku 仅 200K，压不了大对话）。'
                   : '仅「摘要」策略会调用摘要模型；「丢弃」策略不消耗额外调用。'}
               </p>
             </div>

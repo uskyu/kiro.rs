@@ -16,10 +16,10 @@ use crate::model::config::{CacheSimulationConfig, Config};
 use super::error::AdminServiceError;
 use super::types::{
     AddCredentialRequest, AddCredentialResponse, BalanceResponse, CacheSimulationResponse,
-    CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
-    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetConcurrencyRequest,
-    SetLoadBalancingModeRequest, SetModelSystemPromptsRequest, SetSystemPromptRequest,
-    SystemPromptResponse,
+    CompactionResponse, CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
+    ModelSystemPromptsResponse, SetCacheSimulationRequest, SetCompactionRequest,
+    SetConcurrencyRequest, SetLoadBalancingModeRequest, SetModelSystemPromptsRequest,
+    SetSystemPromptRequest, SystemPromptResponse,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
@@ -143,10 +143,11 @@ impl AdminService {
             model_system_prompts,
             cache_simulation,
             // 从当前配置读取压缩配置；缺失时用默认值
-            compaction: Arc::new(RwLock::new(
-                serde_json::to_value(&token_manager.config().compaction)
-                    .unwrap_or_else(|_| default_compaction_json()),
-            )),
+            compaction: {
+                let initial = serde_json::to_value(&token_manager.config().compaction)
+                    .unwrap_or_else(|_| default_compaction_json());
+                Arc::new(RwLock::new(initial))
+            },
         }
     }
 

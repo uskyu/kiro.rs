@@ -169,24 +169,12 @@ fn map_provider_error(err: Error) -> Response {
 /// 应用上下文自动压缩
 ///
 /// 从全局配置读取压缩参数，超阈值时裁剪 `payload.messages`。
-/// 无论是否启用压缩，超限时都会记一条 warn，便于排查「模型不回复」类问题。
+/// 压缩日志由 `compactor::maybe_compact` 统一输出（含未启用时的危险水位告警）。
 fn apply_compaction(payload: &mut MessagesRequest) {
     let config = super::compactor::current_config();
-    if !config.enabled {
-        return;
-    }
-
-    if let Some(result) = super::compactor::maybe_compact(payload, &payload.model, &config) {
-        tracing::info!(
-            original = result.original_tokens,
-            compacted = result.compacted_tokens,
-            dropped = result.dropped_messages,
-            "上下文压缩: {} -> {} tokens（丢弃 {} 条消息）",
-            result.original_tokens,
-            result.compacted_tokens,
-            result.dropped_messages
-        );
-    }
+    // 先取出模型名，避免 `&mut payload` 与 `&payload.model` 的借用冲突
+    let model = payload.model.clone();
+    let _ = super::compactor::maybe_compact(payload, &model, &config);
 }
 
 fn apply_default_system_prompt(

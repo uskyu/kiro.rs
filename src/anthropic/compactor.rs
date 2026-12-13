@@ -52,9 +52,9 @@ pub fn set_config(config: CompactionConfig) {
 
 /// 实际可用输入上限（实测值，比 `get_context_window_size` 的标称值保守）
 ///
-/// 实测 Kiro 侧：haiku 约 200K，sonnet / opus 5.x 约 60 万；输入超过约 50 万时
+/// 实测 Kiro 侧：haiku 约 200K，sonnet / opus 5.x 来约 60 万；输入超过约 50 万时
 /// 会静默丢弃大部分内容并返回空结果。因此非 haiku 模型按 550K 估算并留安全余量。
-/// 若标称窗口更小（旧模型），以标称值为上限，避免阈值超过真实容量。
+/// 标称窗口更小的旧模型（如 200K 的 4.5 系列）以标称值为上限，避免阈值超过真实容量。
 fn effective_input_limit(model: &str) -> u64 {
     let empirical = if model.to_lowercase().contains("haiku") {
         200_000
@@ -66,8 +66,17 @@ fn effective_input_limit(model: &str) -> u64 {
     empirical.min(declared)
 }
 
+/// 上游静默截断的危险水位
+///
+/// 实测输入超过约 50 万后，上游会丢弃大部分内容并返回空结果；
+/// haiku 的实际容量则是 200K。
+fn danger_limit(model: &str) -> u64 {
+    effective_input_limit(model).min(500_000)
+}
+
 /// 压缩结果
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // messages / compacted 供调用方展示或后续 Admin 使用
 pub struct CompactionResult {
     /// 压缩后的消息列表
     pub messages: Vec<Message>,
@@ -90,15 +99,25 @@ pub fn maybe_compact(
     model: &str,
     config: &CompactionConfig,
 ) -> Option<CompactionResult> {
+    let original_tokens = estimate_request_tokens(req);
+
+    // 未启用时仍检查危险水位：出现「模型不回复」时能直接从日志看到原因
     if !config.enabled {
+        if original_tokens >= danger_limit(model) {
+            tracing::warn!(
+                model = %model,
+                tokens = original_tokens,
+                danger_tokens = danger_limit(model),
+                "输入已接近上游静默截断危险区，但上下文压缩未启用（compaction.enabled=false）"
+            );
+        }
         return None;
     }
 
-    // 1. 估算当前 tokens 并判断是否触发
+    // 1. 判断是否触发
     let window = effective_input_limit(model);
     let trigger_ratio = config.trigger_ratio.clamp(0.1, 1.0);
     let trigger_limit = (window as f64 * trigger_ratio) as u64;
-    let original_tokens = estimate_request_tokens(req);
     if original_tokens < trigger_limit {
         return None;
     }
@@ -126,10 +145,12 @@ pub fn maybe_compact(
         }
     }
 
-    // 2. 计算保留区起点：至少保留最后一条消息（当前用户输入）
+    // 2. 计算保留区起点
+    // keep_recent_messages 是硬性下限：最近 N 条消息永不参与压缩
     let total = req.messages.len();
     let keep = config.keep_recent_messages.max(1).min(total);
-    let mut start = total - keep;
+    let max_start = total - keep;
+    let mut start = max_start;
 
     // 起始点可能落在 assistant 或 tool_result 上，向前回退到合法边界：
     // - 首条保留消息必须是 user，避免破坏 user / assistant 交替
@@ -144,29 +165,35 @@ pub fn maybe_compact(
             original_tokens,
             message_count = total,
             trigger_tokens = trigger_limit,
-            "上下文已超阈值，但历史无法安全裁剪（保留区覆盖全部消息），原样转发"
+            "上下文已超阈值，但历史无法安全裁剪（保留区覆盖全部消息或边界不合法），原样转发"
         );
         return None;
     }
 
-    // 3. 从中段（最老的开始）持续丢弃，直到降到目标水位或没有可安全丢弃的消息
+    // 3. 从中段（最老的开始）持续丢弃，直到降到目标水位或触及 keep_recent 下限
     let mut compacted_tokens = original_tokens - estimate_messages_tokens(&req.messages[..start]);
-    while compacted_tokens > target_limit {
-        match next_valid_boundary(&req.messages, start) {
+    while compacted_tokens > target_limit && start < max_start {
+        match next_valid_boundary(&req.messages, start, max_start) {
             Some(next) => {
                 compacted_tokens -= estimate_messages_tokens(&req.messages[start..next]);
                 start = next;
             }
             None => {
-                tracing::warn!(
-                    model = %model,
-                    compacted_tokens,
-                    target_tokens = target_limit,
-                    "压缩后仍高于目标水位，但没有更多可安全丢弃的历史"
-                );
+                // 中间存在不合法边界（如 tool_use / tool_result 配对），
+                // 继续保留这段历史比拆散配对更安全
                 break;
             }
         }
+    }
+
+    if compacted_tokens > target_limit {
+        tracing::debug!(
+            model = %model,
+            compacted_tokens,
+            target_tokens = target_limit,
+            keep_recent = keep,
+            "压缩后仍高于目标水位（受 keep_recent 或不合法边界限制）"
+        );
     }
 
     let dropped_messages = start;
@@ -178,6 +205,7 @@ pub fn maybe_compact(
         model = %model,
         window,
         trigger_tokens = trigger_limit,
+        target_tokens = target_limit,
         original_tokens,
         compacted_tokens,
         dropped_messages,
@@ -264,9 +292,9 @@ fn count_block_tokens(block: &Value) -> u64 {
 /// 判断 `messages[start..]` 是否是一个安全的裁剪边界
 ///
 /// 条件：
-/// 1. 首条保留消息必须是 user（保证角色交替）
+/// 1. 首条保留消息必须是 user（保证 user / assistant 交替不被破坏）
 /// 2. 开头连续的 user 消息中不能有 tool_result 引用已被丢弃的 tool_use
-///    （tool_result 只能引用更早的 tool_use，所以这类引用一定指向丢弃区）
+///    （tool_result 只可能引用更早的 tool_use，所以这类引用一定指向丢弃区）
 fn is_valid_boundary(messages: &[Message], start: usize) -> bool {
     if start >= messages.len() {
         return true;
@@ -292,10 +320,10 @@ fn is_valid_boundary(messages: &[Message], start: usize) -> bool {
     true
 }
 
-/// 查找下一个安全的裁剪边界（从 `from + 1` 开始）
-fn next_valid_boundary(messages: &[Message], from: usize) -> Option<usize> {
+/// 在 `(from, max_start]` 范围内查找下一个安全的裁剪边界
+fn next_valid_boundary(messages: &[Message], from: usize, max_start: usize) -> Option<usize> {
     let mut i = from + 1;
-    while i < messages.len() {
+    while i <= max_start && i < messages.len() {
         if is_valid_boundary(messages, i) {
             return Some(i);
         }
@@ -342,7 +370,7 @@ mod tests {
     use crate::anthropic::types::SystemMessage;
     use serde_json::json;
 
-    /// 构造一个只含纯文本的消息
+    /// 构造一个只含纯文本的消息（ASCII：4 字符 ≈ 1 token）
     fn text_message(role: &str, chars: usize) -> Message {
         Message {
             role: role.to_string(),
@@ -402,16 +430,29 @@ mod tests {
         }
     }
 
+    /// 生成 n 条 user / assistant 交替的消息（每条 chars 个 ASCII 字符）
+    fn alternating_messages(n: usize, chars: usize) -> Vec<Message> {
+        (0..n)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                text_message(role, chars)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effective_limit_uses_empirical_window() {
+        // haiku 实测 200K，标称同值
+        assert_eq!(effective_input_limit("claude-haiku-4-5-20251001"), 200_000);
+        // sonnet-5 标称 1M，但实测约 60 万，按 550K 保守估算
+        assert_eq!(effective_input_limit("claude-sonnet-5"), 550_000);
+        // 标称 200K 的旧模型以标称值为上限
+        assert_eq!(effective_input_limit("claude-sonnet-4-5-20250929"), 200_000);
+    }
+
     #[test]
     fn no_compaction_below_threshold() {
-        let mut req = request_with(
-            "claude-haiku-4-5-20251001",
-            vec![
-                text_message("user", 1_000),
-                text_message("assistant", 1_000),
-                text_message("user", 1_000),
-            ],
-        );
+        let mut req = request_with("claude-haiku-4-5-20251001", alternating_messages(3, 1_000));
         let original_len = req.messages.len();
 
         let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(1));
@@ -424,15 +465,7 @@ mod tests {
     fn disabled_config_never_compacts() {
         let mut req = request_with(
             "claude-haiku-4-5-20251001",
-            (0..20)
-                .map(|i| {
-                    if i % 2 == 0 {
-                        text_message("user", 50_000)
-                    } else {
-                        text_message("assistant", 50_000)
-                    }
-                })
-                .collect(),
+            alternating_messages(20, 50_000),
         );
         let original_len = req.messages.len();
 
@@ -442,30 +475,28 @@ mod tests {
             &CompactionConfig::default(),
         );
 
-        assert!(result.is_none());
+        assert!(result.is_none(), "未启用压缩时应原样转发");
         assert_eq!(req.messages.len(), original_len);
     }
 
     #[test]
     fn drops_middle_and_keeps_recent() {
-        // 20 条消息 * 120K 字符 ≈ 600K tokens，远超 haiku 的 150K 触发线
-        let mut messages = Vec::new();
-        for i in 0..20 {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            messages.push(text_message(role, 120_000));
-        }
-        let last_content = messages.last().unwrap().content.clone();
-        let mut req = request_with("claude-haiku-4-5-20251001", messages);
+        // 21 条 * 30K tokens = 630K，远超 haiku 的 150K 触发线；末尾为 user
+        let mut req = request_with(
+            "claude-haiku-4-5-20251001",
+            alternating_messages(21, 120_000),
+        );
+        let last_content = req.messages.last().unwrap().content.clone();
 
-        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(3))
+        // keep_recent = 5 时起点是 index 16（user），无需回退
+        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(5))
             .expect("应触发压缩");
 
         assert!(result.compacted);
-        assert!(result.dropped_messages > 0);
-        // 保留条数不会多于 keep_recent（边界回退只会多保留，不会少保留）
-        assert!(req.messages.len() >= 1);
-        assert!(req.messages.len() <= 3 + 1);
-        // 首条必须是 user，且角色严格交替
+        assert_eq!(result.dropped_messages, 16);
+        assert_eq!(req.messages.len(), 5);
+        assert_eq!(result.messages.len(), 5);
+        // 首条必须是 user，且角色严格交替，末尾保持 user
         assert_eq!(req.messages[0].role, "user");
         for pair in req.messages.windows(2) {
             assert_ne!(
@@ -474,6 +505,7 @@ mod tests {
                 pair[0].role, pair[1].role
             );
         }
+        assert_eq!(req.messages.last().unwrap().role, "user");
         // 最新一条消息必须原样保留
         assert_eq!(req.messages.last().unwrap().content, last_content);
         // system 不在 messages 里，压缩不会改动它
@@ -496,23 +528,17 @@ mod tests {
         ];
         let mut req = request_with("claude-haiku-4-5-20251001", messages);
 
-        // 目标水位设为 0.7（≈140K），保证只丢一次中段即可达标，
-        // 从而能验证「保留区首条 tool_result 会把对应 tool_use 一起拉进来」
-        let config = CompactionConfig {
-            enabled: true,
-            trigger_ratio: 0.75,
-            target_ratio: 0.7,
-            keep_recent_messages: 3,
-            ..Default::default()
-        };
-        let result =
-            maybe_compact(&mut req, "claude-haiku-4-5-20251001", &config).expect("应触发压缩");
+        // keep_recent = 2 时起点是 assistant（index 7），回退到 tool_result（index 6）仍不合法，
+        // 必须再回退到它对应的 tool_use（index 5）之前的 user（index 4）
+        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(2))
+            .expect("应触发压缩");
 
-        // keep_recent = 3 时起点是 tool_result（index 6），
-        // 向前回退到 index 4 的 user，tool_use（index 5）与 tool_result（index 6）都在保留区
         assert_eq!(result.dropped_messages, 4);
+        assert_eq!(req.messages.len(), 5);
         assert_eq!(req.messages[0].role, "user");
+        assert_eq!(req.messages[1].role, "assistant");
 
+        // tool_use 与 tool_result 必须一起保留
         let kept_tool_use_ids = collect_tool_use_ids(&req.messages);
         assert!(kept_tool_use_ids.contains("toolu_1"), "tool_use 应被保留");
 
@@ -538,14 +564,12 @@ mod tests {
 
     #[test]
     fn compacted_tokens_are_lower() {
-        let mut messages = Vec::new();
-        for i in 0..20 {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            messages.push(text_message(role, 120_000));
-        }
-        let mut req = request_with("claude-haiku-4-5-20251001", messages);
+        let mut req = request_with(
+            "claude-haiku-4-5-20251001",
+            alternating_messages(21, 120_000),
+        );
 
-        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(3))
+        let result = maybe_compact(&mut req, "claude-haiku-4-5-20251001", &enabled_config(5))
             .expect("应触发压缩");
 
         assert!(
@@ -554,21 +578,16 @@ mod tests {
             result.original_tokens,
             result.compacted_tokens
         );
-        // 目标水位为窗口的 50%（haiku 200K → 100K）
-        assert!(result.compacted_tokens <= 100_000);
+        // 630K -> 150K（保留 5 条 * 30K），低于触发线 150K 附近的目标水位
+        assert_eq!(result.compacted_tokens, result.original_tokens - 480_000);
+        assert!(result.compacted_tokens < 200_000);
     }
 
     #[test]
     fn keep_recent_larger_than_total_does_not_panic() {
         let mut req = request_with(
             "claude-haiku-4-5-20251001",
-            vec![
-                text_message("user", 120_000),
-                text_message("assistant", 120_000),
-                text_message("user", 120_000),
-                text_message("assistant", 120_000),
-                text_message("user", 120_000),
-            ],
+            alternating_messages(5, 120_000),
         );
         let original_len = req.messages.len();
 
@@ -580,16 +599,14 @@ mod tests {
 
     #[test]
     fn summarize_strategy_falls_back_to_drop() {
-        let mut messages = Vec::new();
-        for i in 0..20 {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            messages.push(text_message(role, 120_000));
-        }
-        let mut req = request_with("claude-haiku-4-5-20251001", messages);
+        let mut req = request_with(
+            "claude-haiku-4-5-20251001",
+            alternating_messages(21, 120_000),
+        );
 
         let config = CompactionConfig {
             enabled: true,
-            keep_recent_messages: 3,
+            keep_recent_messages: 5,
             strategy: "summarize".to_string(),
             ..Default::default()
         };
@@ -597,6 +614,6 @@ mod tests {
             .expect("summarize 应回退到 drop 并执行压缩");
 
         assert!(result.compacted);
-        assert!(result.dropped_messages > 0);
+        assert_eq!(result.dropped_messages, 16);
     }
 }
