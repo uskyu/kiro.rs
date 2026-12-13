@@ -117,6 +117,14 @@ fn danger_limit(model: &str) -> u64 {
     (effective_input_limit(model) as f64 * 0.9) as u64
 }
 
+/// 压缩后最多保留的消息条数
+///
+/// 上游处理耗时与消息条数成正比，不只是 token 量。
+/// 实测：25 条消息的请求 12 秒完成；1809 条压缩到 852 条后仍然超时断流。
+/// 因此压缩必须同时约束 token 与条数两个维度。
+/// 120 条约等于 60 轮完整对话，对 Agent 连续对话足够。
+const MAX_KEEP_MESSAGES: usize = 120;
+
 /// 压缩结果
 ///
 /// `messages` / `compacted` 目前仅供调用方展示，后续 Admin 面板或日志统计可用。
@@ -242,7 +250,13 @@ pub async fn summarize_compact(
     // 保留区起点：先按 keep_recent 条算，再按目标 token 水位自适应。
     // 消息少但每条很长时（25 条 = 105 万 token），只按条数会导致保留区
     // 远超目标水位、中段为空，压缩失效。
-    let keep = config.keep_recent_messages.max(1).min(total);
+    // 保留条数同时受 keep_recent 与 MAX_KEEP_MESSAGES 约束：
+    // 上游处理耗时与条数成正比，保留过多条即使 token 达标也会慢到断流。
+    let keep = config
+        .keep_recent_messages
+        .max(1)
+        .min(MAX_KEEP_MESSAGES)
+        .min(total);
     let mut start = total.saturating_sub(keep);
 
     // 若保留区仍超目标水位，继续向前丢弃（最多留 1 条），
@@ -603,6 +617,8 @@ pub fn maybe_compact(
     // 因此最深处允许丢到只剩 1 条；实际停在哪里由「降到目标水位」决定。
     let total = req.messages.len();
     let keep = config.keep_recent_messages.max(1);
+    // 最深处保留 1 条：循环会一直探测到该边界，
+    // 因此 MAX_KEEP_MESSAGES 的条数约束一定能满足（除非边界非法）。
     let max_start = total.saturating_sub(1);
     if max_start == 0 {
         tracing::warn!(
@@ -635,7 +651,9 @@ pub fn maybe_compact(
             continue;
         }
         deepest = Some(start);
-        if original_tokens - dropped_tokens <= target_limit {
+        // 必须同时满足：token 降到目标水位，且保留条数不超过上限
+        let kept_messages = total - start;
+        if original_tokens - dropped_tokens <= target_limit && kept_messages <= MAX_KEEP_MESSAGES {
             chosen = Some(start);
             break;
         }
