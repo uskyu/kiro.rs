@@ -341,7 +341,20 @@ Output only the summary, no preamble.\n\n{}",
         "messages": [{ "role": "user", "content": prompt }]
     });
 
-    let resp = provider.call_api(&payload.to_string()).await?;
+    let conversion = super::converter::convert_request(&summary_req)
+        .map_err(|e| anyhow::anyhow!("摘要请求转换失败: {:?}", e))?;
+
+    // 必须用 KiroRequest 包装，产出 {"conversationState": ...} 结构；
+    // 直接序列化 conversation_state 会缺少外层包装，上游报 Improperly formed request。
+    let kiro_request = crate::kiro::model::requests::kiro::KiroRequest {
+        conversation_state: conversion.conversation_state,
+        profile_arn: None,
+    };
+
+    let kiro_body = serde_json::to_string(&kiro_request)
+        .map_err(|e| anyhow::anyhow!("摘要请求序列化失败: {}", e))?;
+
+    let resp = provider.call_api(&kiro_body).await?;
     let value: Value = resp.json().await?;
 
     let text = value
