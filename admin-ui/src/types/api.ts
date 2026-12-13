@@ -181,6 +181,21 @@ export interface FreezeConfigResponse {
 
 export type SetFreezeConfigRequest = FreezeConfigResponse
 
+// 上下文压缩策略
+export type CompactionStrategy = 'drop' | 'summarize'
+
+// 上下文压缩配置
+export interface CompactionConfigResponse {
+  enabled: boolean
+  triggerRatio: number
+  targetRatio: number
+  keepRecentMessages: number
+  strategy: CompactionStrategy
+  summaryModel: string | null
+}
+
+export type SetCompactionRequest = CompactionConfigResponse
+
 // 更新凭据请求
 export interface UpdateCredentialRequest {
   proxyUrl?: string | null

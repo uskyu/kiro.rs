@@ -166,6 +166,29 @@ fn map_provider_error(err: Error) -> Response {
         .into_response()
 }
 
+/// 应用上下文自动压缩
+///
+/// 从全局配置读取压缩参数，超阈值时裁剪 `payload.messages`。
+/// 无论是否启用压缩，超限时都会记一条 warn，便于排查「模型不回复」类问题。
+fn apply_compaction(payload: &mut MessagesRequest) {
+    let config = super::compactor::current_config();
+    if !config.enabled {
+        return;
+    }
+
+    if let Some(result) = super::compactor::maybe_compact(payload, &payload.model, &config) {
+        tracing::info!(
+            original = result.original_tokens,
+            compacted = result.compacted_tokens,
+            dropped = result.dropped_messages,
+            "上下文压缩: {} -> {} tokens（丢弃 {} 条消息）",
+            result.original_tokens,
+            result.compacted_tokens,
+            result.dropped_messages
+        );
+    }
+}
+
 fn apply_default_system_prompt(
     payload: &mut MessagesRequest,
     default_system_prompt: &str,
@@ -533,6 +556,12 @@ pub async fn post_messages(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    // 上下文自动压缩：在转换为 Kiro 格式之前裁剪过长历史
+    //
+    // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
+    // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    apply_compaction(&mut payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
@@ -1102,6 +1131,12 @@ pub async fn post_messages_cc(
 
     // 检测模型名是否包含 "thinking" 后缀，若包含则覆写 thinking 配置
     override_thinking_from_model_name(&mut payload);
+
+    // 上下文自动压缩：在转换为 Kiro 格式之前裁剪过长历史
+    //
+    // 触发原因：实测输入超过约 45~50 万 token 时，Kiro 会静默丢弃大部分内容
+    // 并返回 HTTP 200 + 空 content，客户端表现为「模型不回复」。
+    apply_compaction(&mut payload);
 
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {

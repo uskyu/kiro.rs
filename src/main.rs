@@ -158,6 +158,9 @@ async fn main() {
         tls_backend: config.tls_backend,
     });
 
+    // 初始化上下文压缩配置（应用启动时读配置文件，之后 Admin 可动态更新）
+    anthropic::compactor::init_config(config.compaction.clone());
+
     // 初始化缓存模拟配置（可通过 Admin API 动态修改）
     let cache_simulation = Arc::new(RwLock::new(config.cache_simulation.clone()));
 

@@ -22,6 +22,7 @@
 //! axum::serve(listener, app).await?;
 //! ```
 
+pub mod compactor;
 mod converter;
 mod handlers;
 mod middleware;
